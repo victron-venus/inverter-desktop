@@ -416,6 +416,7 @@ dependencies = [
 name = "inverter-frigate-worker"
 version = "0.2.0"
 dependencies = [
+ "inverter-worker-protocol",
  "percent-encoding",
  "rumqttc-v4-next",
  "rustls",
@@ -427,6 +428,15 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "inverter-worker-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
