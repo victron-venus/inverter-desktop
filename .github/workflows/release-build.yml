@@ -109,9 +109,9 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         run: sudo apt-get install -y libappindicator3-dev
       - name: Build desktop installers
-        run:
-          if [ -n "$TAURI_TARGET" ]; then pnpm tauri build --ci --target "$TAURI_TARGET"; else pnpm tauri build
-          --ci; fi
+        run: >-
+          if [ -n "$TAURI_TARGET" ]; then pnpm tauri build --ci --target "$TAURI_TARGET"; else
+          pnpm tauri build --ci; fi
         env:
           TAURI_TARGET: ${{ matrix.target }}
           TAURI_APP_VERSION: ${{ inputs.version }}
@@ -182,8 +182,9 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: '1.99.1'
-          targets:
-            ${{ matrix.type == 'ios' && 'aarch64-apple-ios' || 'aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android'
+          targets: >-
+            ${{ matrix.type == 'ios' && 'aarch64-apple-ios' ||
+            'aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android'
             }}
       - name: Check accepted RC toolchain before compiling
         env:
