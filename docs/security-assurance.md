@@ -83,15 +83,17 @@ Binary presence alone is not a confirmed exploitable vulnerability.
 
 Unfiltered Cargo audit on the baseline returned no vulnerability-list entries but
 reported the unmaintained `proc-macro-error` and `ttf-parser` components and the
-`glib::VariantStrIter` unsoundness advisory. The `glib` issue is fixed by a minimal, provenance-recorded backport of upstream
-PR 1343 in [the vendored crate](../src-tauri/vendor/glib-0.18.5/INVERTER-PATCH.md).
-The 0.18 line ends at 0.18.5, so a fixed compatible patch release is unavailable.
-The three optimized regression tests call the actual patched iterator, and Linux
-CI runs them. Version-based tools may still list the advisory against the
-unchanged 0.18.5 version; no advisory ignore was added. The two unmaintained
-components remain tracked update risks, not proven exploitable vulnerabilities. The six obsolete webpki and
-quick-xml ignores are removed: the locked fixed versions are webpki 0.103.15 and
-quick-xml 0.41.0. Do not restore old suppressions when a future advisory appears.
+`glib::VariantStrIter` unsoundness advisory. The Tauri 2.13 family moved the GTK
+stack to gtk-rs 0.19 / `glib` 0.22, which already carries the upstream
+out-pointer fix, so the application graph no longer needs a local patch and the
+`[patch.crates-io]` override is removed. The vendored 0.18.5 crate is retained
+only as the pinned subject of `tests/glib-variant-regression`: its provenance
+record and the optimized regression still prove the backport, and the crate is no
+longer linked into the application. The two unmaintained components remain
+tracked update risks, not proven exploitable vulnerabilities. The six obsolete
+webpki and quick-xml ignores are removed: the locked fixed versions are webpki
+0.103.15 and quick-xml 0.41.0. Do not restore old suppressions when a future
+advisory appears.
 
 Source and releases are distributed over GitHub HTTPS. Published checksums and
 source-bound manifests improve integrity, but are not independent signatures.

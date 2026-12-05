@@ -123,7 +123,10 @@ variable/install-prefix contract remain Silver limitations.
 The GLib compatibility fix adds a separate locked three-test release-mode
 regression crate under `tests/glib-variant-regression`. It calls the vendored
 `VariantStrIter` implementation with compiler optimization enabled; ordinary
-application tests alone do not establish this dependency fix.
+application tests alone do not establish this dependency fix. Since the Tauri
+2.13 family moved the application to `glib` 0.22, which carries the same
+upstream fix, that crate is now the only consumer of the vendored 0.18.5 copy
+and the application no longer patches crates.io for it.
 
 The same optimized GLib regression against the original registry crate terminated
 with SIGSEGV; the patched crate passed all three tests. This control confirms that

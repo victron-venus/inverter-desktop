@@ -8,8 +8,11 @@ mutable and passed as `&mut p`. This is the exact change from gtk-rs
 `INVERTER-PATCH.json` records registry provenance and changed-file hashes.
 
 The published 0.18 series ends at 0.18.5; the fixed 0.20 API cannot replace it in
-Tauri's GTK dependency graph by a patch-version update. The path patch preserves
-that graph. Remove it when all consumers use a fixed compatible upstream crate.
+Tauri's GTK dependency graph by a patch-version update. The Tauri 2.13 family
+moves that graph to gtk-rs 0.19 / glib 0.22, which carries the same fix, so the
+application no longer patches crates.io for glib. The vendored crate is retained
+as the pinned subject of `tests/glib-variant-regression`, which keeps proving the
+backport with optimization enabled.
 The version is deliberately unchanged: version-based scanners may still report
 the informational unsoundness advisory; inspect this backport instead of adding
 a blanket ignore. Unmaintained upstream dependencies are a separate concern.
