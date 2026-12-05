@@ -22,6 +22,22 @@
   ],
   "packageRules": [
     {
+      "description": [
+        "Hold the Android Kotlin Gradle plugin at 2.4.21: the Android CI job runs",
+        "CodeQL's java-kotlin extractor over the Gradle build, and it aborts with",
+        "'Kotlin version 2.5.0 is too recent. CodeQL currently supports versions",
+        "below 2.4.30'. Lift this hold together with a CodeQL action that supports",
+        "Kotlin 2.5."
+      ],
+      "matchFileNames": [
+        "src-tauri/gen/android/build.gradle.kts"
+      ],
+      "matchPackageNames": [
+        "org.jetbrains.kotlin:kotlin-gradle-plugin"
+      ],
+      "allowedVersions": "<=2.4.21"
+    },
+    {
       "matchManagers": [
         "npm"
       ],
