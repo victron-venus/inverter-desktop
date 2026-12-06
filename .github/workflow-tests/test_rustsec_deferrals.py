@@ -63,7 +63,7 @@ class RustSecDeferralTests(unittest.TestCase):
         self.validate(NOW)
 
     def test_exact_utc_expiry_is_enforced(self):
-        approved_expiry = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        approved_expiry = datetime(2027, 3, 2, tzinfo=timezone.utc)
         self.assertEqual(GUARD.EXPIRES, approved_expiry)
         self.validate(approved_expiry - timedelta(microseconds=1))
         for now in (
@@ -76,7 +76,7 @@ class RustSecDeferralTests(unittest.TestCase):
 
     def test_expiry_is_the_same_in_another_timezone(self):
         pacific_standard_time = timezone(timedelta(hours=-8))
-        local_expiry = datetime(2026, 11, 30, 16, tzinfo=pacific_standard_time)
+        local_expiry = datetime(2027, 3, 1, 16, tzinfo=pacific_standard_time)
         self.validate(local_expiry - timedelta(microseconds=1))
         with self.assertRaisesRegex(ValueError, "expired"):
             self.validate(local_expiry)
