@@ -9,5 +9,5 @@
   ],
   "upstream_file_sha256": "1fd02859333761c45321b32f28b24233446b97d0022a90d3a937ed162585b90e",
   "patched_file_sha256": "a0f5ee8acb8faa089bcdfbc9a57372609fce7654026ccef7d9a224d05a654ccc",
-  "reason": "The 0.18 series used by Tauri GTK ends at 0.18.5; upstream fix shipped in 0.20 with incompatible dependent API requirements. Preserve the 0.18 API and backport the exact two-line fix."
+  "reason": "The 0.18 series used by Tauri GTK ends at 0.18.5; upstream fix shipped in 0.20. Tauri 2.13 moved the application to glib 0.22, so this crate is now consumed only by tests/glib-variant-regression as the pinned regression subject; keep the 0.18 API and backport for that proof."
 }
