@@ -27,6 +27,14 @@ for base in bases:
     if not bundle.exists():
         continue
     for path in sorted(bundle.rglob("*")):
+        # Tauri caches its bundler helpers (linuxdeploy, plugins) under
+        # bundle/<format>/tools/. Those are AppImages too, but they are build
+        # inputs, not products: verifying one as the application package fails
+        # on the missing usr/bin/inverter-dashboard payload. Every real
+        # installer sits exactly one level below the bundle as <format>/<file>,
+        # so anything deeper is a helper and is skipped rather than collected.
+        if len(path.relative_to(bundle).parts) != 2:
+            continue
         if path.is_dir() and path.suffix == ".app":
             verify_bundle(path)
             if (root / ".release-plan.json").exists():
