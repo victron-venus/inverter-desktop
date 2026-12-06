@@ -119,6 +119,32 @@ runtime migration still needs Linux Secret Service key continuity, notification
 race/delivery coverage and the other platform checks below. Continuing to use
 retired dependencies remains the accepted, time-limited risk.
 
+### Explicit exception review on 6 December 2026 (UTC), deadline 2 March 2027
+
+The 1 December 2026 deadline was reached and the guard failed closed again, so
+`check-5 / Cargo Deny Check` rejected every run with `RustSec deferral rejected:
+zbus retirement deferral expired at 2026-12-01`. The user then explicitly approved
+extension **through 2 March 2027 at 00:00 UTC**. This is a new human review
+decision, not an automatic renewal.
+
+The retirement path was rechecked on 6 December 2026 and is still incomplete:
+
+- `tauri-plugin-notification` 2.8.1 (latest stable) still depends on `zbus ^5`;
+- `tauri-plugin-opener` 2.7.3 (latest stable) still depends on `zbus ^5.9`;
+- `zbus-secret-service-keyring-store` 1.0.1 (latest) still depends on
+  `secret-service ^5` and `zbus ^5`, so `keyring` 4.2.0 (latest) has no
+  maintained Secret Service backend on zbus 6;
+- `secret-service` 6.0.0 exists (released 2026-11-22) but nothing in the reviewed
+  graph can consume it yet.
+
+The locked graph is therefore unchanged: `zbus` 5.16.0 and 6.3.0, `zvariant` and
+`zvariant_derive` 5.12.0, `zbus_names` 4.3.2, `secret-service` 5.1.0, keyring
+store 1.0.0, `keyring` 4.2.0 and `notify-rust` 4.19.0 remain exact and mandatory.
+Only the deadline changes. The advisory classification/remediation checks, the
+exact-version and multiplicity checks, registry sources, the two unrelated ignores
+and both Cargo Deny configurations are untouched, so any dependency, advisory or
+configuration drift still fails before the new deadline.
+
 Only the guard's expiry changes. Its advisory IDs and classification/remediation
 checks, exact versions, registry sources and multiplicity are unchanged, including
 both required zbus/zbus_macros versions. The two unrelated existing ignore entries
@@ -162,7 +188,8 @@ and Rust plugin versions compatible. Verify existing Linux Secret Service keys,
 notification delivery, file reveal, the Apple trust regressions and the native
 desktop/mobile CI matrix. Then remove the three ignore entries and the temporary
 guard after a fresh Cargo Deny scan succeeds without them. Do not silently extend
-the deadline when an upstream release is still pending.
+the deadline when an upstream release is still pending; an extension needs the
+same explicit review and recorded evidence as the 2 March 2027 decision above.
 
 ## QUIC transport patch levels
 
