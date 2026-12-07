@@ -104,3 +104,4 @@ C*.md
 # Disposable real-browser acceptance evidence.
 .compatibility/
 A*S.md
+installTorrServerMac.sh
