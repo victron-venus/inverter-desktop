@@ -454,6 +454,106 @@ fn check_path_tree(paths: &[ArchiveEntry]) -> Result<(), String> {
     Ok(())
 }
 
+struct LocalHeader {
+    path: String,
+    header: Range<usize>,
+    data: Range<usize>,
+    data_end: usize,
+    size: usize,
+}
+
+fn read_local_header(
+    bytes: &[u8],
+    offset: usize,
+    central_start: usize,
+) -> Result<LocalHeader, String> {
+    if u32_at(bytes, offset)? != 0x0403_4b50
+        || !matches!(u16_at(bytes, offset + 4)?, 10 | 20)
+        || u16_at(bytes, offset + 6)? & !0x0800 != 0
+        || u16_at(bytes, offset + 8)? != 0
+        || u16_at(bytes, offset + 28)? != 0
+    {
+        return Err("plugin ZIP requires stored entries without optional ZIP features".into());
+    }
+    let size = u32_at(bytes, offset + 18)? as usize;
+    if size != u32_at(bytes, offset + 22)? as usize {
+        return Err("stored plugin ZIP sizes disagree".into());
+    }
+    let name_len = usize::from(u16_at(bytes, offset + 26)?);
+    if name_len == 0 || name_len > 240 {
+        return Err("invalid plugin ZIP path length".into());
+    }
+    let data_start = offset
+        .checked_add(30 + name_len)
+        .ok_or("plugin ZIP size overflow")?;
+    let data_end = data_start
+        .checked_add(size)
+        .ok_or("plugin ZIP size overflow")?;
+    if data_end > central_start {
+        return Err("overlapping or truncated plugin ZIP data".into());
+    }
+    let path = std::str::from_utf8(
+        bytes
+            .get(offset + 30..data_start)
+            .ok_or("truncated plugin ZIP filename")?,
+    )
+    .map_err(|_| "plugin ZIP filename must be UTF-8".to_string())?
+    .to_string();
+    Ok(LocalHeader {
+        path,
+        header: offset..data_start,
+        data: data_start..data_end,
+        data_end,
+        size,
+    })
+}
+
+fn regular_central_file(creator: u16, external: u32) -> bool {
+    let mode = external >> 16;
+    let regular_mode = mode & 0o170000 == 0o100000 && mode & 0o7000 == 0;
+    match creator {
+        3 => regular_mode,
+        // ZIP writers on Windows can retain Unix mode bits while marking
+        // the creator as DOS. Validate those bits; never ignore a symlink
+        // or special-file mode just because the creator is not Unix.
+        0 => mode == 0 || regular_mode,
+        _ => false,
+    }
+}
+
+fn central_metadata_ok(
+    bytes: &[u8],
+    offset: usize,
+    entry: &ArchiveEntry,
+    end: usize,
+) -> Result<usize, String> {
+    let creator = u16_at(bytes, offset + 4)? >> 8;
+    let external = u32_at(bytes, offset + 38)?;
+    if u32_at(bytes, offset)? != 0x0201_4b50
+        || !regular_central_file(creator, external)
+        || external & 0x10 != 0
+        || u16_at(bytes, offset + 30)? != 0
+        || u16_at(bytes, offset + 32)? != 0
+        || u16_at(bytes, offset + 34)? != 0
+        || u16_at(bytes, offset + 36)? != 0
+        || u32_at(bytes, offset + 42)? as usize != entry.header.start
+    {
+        return Err("plugin ZIP central entry is not a plain regular file".into());
+    }
+    let name_len = usize::from(u16_at(bytes, offset + 28)?);
+    let next = offset
+        .checked_add(46 + name_len)
+        .ok_or("plugin ZIP central-directory size overflow")?;
+    if next > end
+        || bytes.get(offset + 46..next) != Some(entry.path.as_bytes())
+        || bytes.get(offset + 6..offset + 28)
+            != bytes.get(entry.header.start + 4..entry.header.start + 26)
+    {
+        return Err("plugin ZIP local and central metadata disagree".into());
+    }
+    Ok(next)
+}
+
 /// Admit only the contiguous classic ZIP subset produced by our packager.
 /// This rejects prepended/trailing data, aliases and overlaps before parsing
 /// central-directory counts or optional fields in the general ZIP reader.
@@ -478,47 +578,16 @@ fn scan_archive(bytes: &[u8]) -> Result<Vec<ArchiveEntry>, String> {
     let mut files = Vec::with_capacity(count);
     let mut offset = 0;
     for index in 0..count {
-        if u32_at(bytes, offset)? != 0x0403_4b50
-            || !matches!(u16_at(bytes, offset + 4)?, 10 | 20)
-            || u16_at(bytes, offset + 6)? & !0x0800 != 0
-            || u16_at(bytes, offset + 8)? != 0
-            || u16_at(bytes, offset + 28)? != 0
-        {
-            return Err("plugin ZIP requires stored entries without optional ZIP features".into());
-        }
-        let size = u32_at(bytes, offset + 18)? as usize;
-        if size != u32_at(bytes, offset + 22)? as usize {
-            return Err("stored plugin ZIP sizes disagree".into());
-        }
-        let name_len = usize::from(u16_at(bytes, offset + 26)?);
-        if name_len == 0 || name_len > 240 {
-            return Err("invalid plugin ZIP path length".into());
-        }
-        let data_start = offset
-            .checked_add(30 + name_len)
-            .ok_or("plugin ZIP size overflow")?;
-        let data_end = data_start
-            .checked_add(size)
-            .ok_or("plugin ZIP size overflow")?;
-        if data_end > central_start {
-            return Err("overlapping or truncated plugin ZIP data".into());
-        }
-        let path = std::str::from_utf8(
-            bytes
-                .get(offset + 30..data_start)
-                .ok_or("truncated plugin ZIP filename")?,
-        )
-        .map_err(|_| "plugin ZIP filename must be UTF-8".to_string())?
-        .to_string();
-        if index == 0 && (path != MANIFEST_PATH || size > MAX_MANIFEST_BYTES) {
+        let local = read_local_header(bytes, offset, central_start)?;
+        if index == 0 && (local.path != MANIFEST_PATH || local.size > MAX_MANIFEST_BYTES) {
             return Err("bounded manifest.json must be the first plugin ZIP entry".into());
         }
         files.push(ArchiveEntry {
-            path,
-            header: offset..data_start,
-            data: data_start..data_end,
+            path: local.path,
+            header: local.header,
+            data: local.data,
         });
-        offset = data_end;
+        offset = local.data_end;
     }
     if offset != central_start {
         return Err("unlisted data before plugin ZIP central directory".into());
@@ -531,41 +600,7 @@ fn scan_archive(bytes: &[u8]) -> Result<Vec<ArchiveEntry>, String> {
         return Err("plugin ZIP payload files must be sorted by portable path".into());
     }
     for entry in &files {
-        let creator = u16_at(bytes, offset + 4)? >> 8;
-        let external = u32_at(bytes, offset + 38)?;
-        let mode = external >> 16;
-        let regular_mode = mode & 0o170000 == 0o100000 && mode & 0o7000 == 0;
-        let regular = match creator {
-            3 => regular_mode,
-            // ZIP writers on Windows can retain Unix mode bits while marking
-            // the creator as DOS. Validate those bits; never ignore a symlink
-            // or special-file mode just because the creator is not Unix.
-            0 => mode == 0 || regular_mode,
-            _ => false,
-        };
-        if u32_at(bytes, offset)? != 0x0201_4b50
-            || !regular
-            || external & 0x10 != 0
-            || u16_at(bytes, offset + 30)? != 0
-            || u16_at(bytes, offset + 32)? != 0
-            || u16_at(bytes, offset + 34)? != 0
-            || u16_at(bytes, offset + 36)? != 0
-            || u32_at(bytes, offset + 42)? as usize != entry.header.start
-        {
-            return Err("plugin ZIP central entry is not a plain regular file".into());
-        }
-        let name_len = usize::from(u16_at(bytes, offset + 28)?);
-        let next = offset
-            .checked_add(46 + name_len)
-            .ok_or("plugin ZIP central-directory size overflow")?;
-        if next > end
-            || bytes.get(offset + 46..next) != Some(entry.path.as_bytes())
-            || bytes.get(offset + 6..offset + 28)
-                != bytes.get(entry.header.start + 4..entry.header.start + 26)
-        {
-            return Err("plugin ZIP local and central metadata disagree".into());
-        }
-        offset = next;
+        offset = central_metadata_ok(bytes, offset, entry, end)?;
     }
     if offset != end {
         return Err("unlisted plugin ZIP central-directory data".into());
