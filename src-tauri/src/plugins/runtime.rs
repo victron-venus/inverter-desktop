@@ -1852,6 +1852,313 @@ async fn run_generation(
     outcome
 }
 
+fn handle_startup(
+    message: &WorkerMessage,
+    spec: &WorkerSpec,
+    entry: &WorkerEntry,
+    startup: &mut StartupPhase,
+    pipes: &WorkerPipes,
+    startup_deadline: Instant,
+) -> Result<(), Outcome> {
+    if Instant::now() >= startup_deadline {
+        return Err(Outcome::Failed("worker_startup_timeout"));
+    }
+    match *startup {
+        StartupPhase::Identity => validate_handshake(&spec.plugin_id, message)
+            .map_err(|_| Outcome::Failed("worker_handshake_invalid"))?,
+        StartupPhase::Configuration => {
+            if !matches!(message, WorkerMessage::ConfigurationReady { revision }
+                if spec.configuration.as_ref().is_some_and(|configuration| &configuration.revision == revision))
+            {
+                return Err(Outcome::Failed("worker_configuration_ack_invalid"));
+            }
+        }
+        StartupPhase::Running => unreachable!(),
+    }
+    let authority = entry
+        .authority
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !authority.enabled || authority.epoch != entry.epoch {
+        return Err(Outcome::Stopped);
+    }
+    if *startup == StartupPhase::Identity {
+        if let Some(configuration) = &spec.configuration {
+            pipes
+                .configure(configuration, startup_deadline)
+                .map_err(Outcome::Failed)?;
+            *startup = StartupPhase::Configuration;
+            return Ok(());
+        }
+    }
+    *startup = StartupPhase::Running;
+    {
+        let mut snapshot = entry
+            .snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        snapshot.state = WorkerState::Running;
+        snapshot.last_error = None;
+    }
+    drop(authority);
+    (entry.changed)();
+    Ok(())
+}
+
+fn handle_http_video(
+    spec: &WorkerSpec,
+    entry: &WorkerEntry,
+    id: String,
+    url: String,
+    title: String,
+    media_kind: HttpMediaKind,
+    cooldown_id: Option<String>,
+) -> Result<bool, Outcome> {
+    let grant = spec
+        .http_video
+        .as_ref()
+        .ok_or(Outcome::Failed("worker_http_video_unauthorized"))?;
+    grant
+        .validate_url(&url)
+        .map_err(|_| Outcome::Failed("worker_http_video_url_invalid"))?;
+    let notify = entry.queue_http_video(
+        grant,
+        id.clone(),
+        url,
+        title.clone(),
+        MediaAdmission {
+            kind: media_kind,
+            cooldown_id,
+            live_preview: false,
+        },
+    );
+    if !(notify && spec.desktop_notifications) {
+        return Ok(notify);
+    }
+    entry.queue_notification(DesktopNotification {
+        plugin_id: spec.plugin_id.clone(),
+        id,
+        title,
+        body: if media_kind.is_video() {
+            "Camera motion clip available"
+        } else {
+            "Camera snapshot available"
+        }
+        .into(),
+        live_view: None,
+    });
+    Ok(notify)
+}
+
+fn handle_http_live(
+    spec: &WorkerSpec,
+    entry: &WorkerEntry,
+    id: String,
+    url: String,
+    title: String,
+) -> Result<bool, Outcome> {
+    let grant = spec
+        .http_video
+        .as_ref()
+        .ok_or(Outcome::Failed("worker_http_live_unauthorized"))?;
+    grant
+        .validate_preview_url(&url)
+        .map_err(|_| Outcome::Failed("worker_http_live_url_invalid"))?;
+    // The automatic preview already announces motion. A native toast
+    // for the same event would cover the camera window.
+    Ok(entry.queue_http_video(
+        grant,
+        id,
+        url,
+        title,
+        MediaAdmission {
+            kind: HttpMediaKind::Video,
+            cooldown_id: None,
+            live_preview: true,
+        },
+    ))
+}
+
+fn handle_mqtt_live(
+    spec: &WorkerSpec,
+    entry: &WorkerEntry,
+    id: String,
+    title: String,
+    camera_id: String,
+    url: String,
+) -> Result<bool, Outcome> {
+    let mapping = spec
+        .live_view
+        .as_ref()
+        .ok_or(Outcome::Failed("worker_mqtt_live_unauthorized"))?;
+    let (url, grant) = mapping
+        .mqtt_preview(&camera_id, &url)
+        .map_err(|_| Outcome::Failed("worker_mqtt_live_url_invalid"))?;
+    Ok(entry.queue_http_video(
+        &grant,
+        id,
+        url.into(),
+        title,
+        MediaAdmission {
+            kind: HttpMediaKind::Video,
+            cooldown_id: Some(format!("mqtt:{camera_id}")),
+            live_preview: true,
+        },
+    ))
+}
+
+fn handle_live_view(
+    spec: &WorkerSpec,
+    entry: &WorkerEntry,
+    id: String,
+    title: String,
+    live_view_id: String,
+) -> Result<bool, Outcome> {
+    let mapping = spec
+        .live_view
+        .as_ref()
+        .ok_or(Outcome::Failed("worker_live_view_unauthorized"))?;
+    let preview = mapping
+        .preview(&live_view_id)
+        .map_err(|_| Outcome::Failed("worker_live_view_preview_unauthorized"))?;
+    let Some((url, grant)) = preview else {
+        return Ok(false);
+    };
+    Ok(entry.queue_http_video(
+        &grant,
+        id,
+        url.into(),
+        title,
+        MediaAdmission {
+            kind: HttpMediaKind::Video,
+            cooldown_id: Some(live_view_id),
+            live_preview: true,
+        },
+    ))
+}
+
+fn notification_live_view(
+    spec: &WorkerSpec,
+    entry: &WorkerEntry,
+    live_view_id: Option<String>,
+) -> Result<Option<LiveViewRequest>, Outcome> {
+    let Some(id) = live_view_id else {
+        return Ok(None);
+    };
+    let grant = spec
+        .live_view
+        .as_ref()
+        .ok_or(Outcome::Failed("worker_live_view_unauthorized"))?;
+    let lease = entry
+        .generation_lease
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .ok_or(Outcome::Stopped)?;
+    Ok(grant
+        .resolve(&id)
+        .map(|url| LiveViewRequest { lease, id, url }))
+}
+
+fn handle_notification(
+    spec: &WorkerSpec,
+    entry: &WorkerEntry,
+    id: String,
+    title: String,
+    body: String,
+    live_view_id: Option<String>,
+) -> Result<bool, Outcome> {
+    if !spec.desktop_notifications {
+        return Err(Outcome::Failed("worker_notification_unauthorized"));
+    }
+    let live_view = notification_live_view(spec, entry, live_view_id)?;
+    Ok(entry.queue_notification(DesktopNotification {
+        plugin_id: spec.plugin_id.clone(),
+        id,
+        title,
+        body,
+        live_view,
+    }))
+}
+
+fn handle_action_result(pending: &mut HashMap<String, Pending>, request_id: String, value: Value) {
+    let Some(request) = pending.remove(&request_id) else {
+        return;
+    };
+    let result = if Instant::now() >= request.deadline {
+        Err(PluginError::DeadlineExceeded)
+    } else {
+        Ok(value)
+    };
+    let _ = request.reply.send(result);
+}
+
+fn handle_message(
+    message: WorkerMessage,
+    spec: &WorkerSpec,
+    entry: &WorkerEntry,
+    pending: &mut HashMap<String, Pending>,
+) -> Result<bool, Outcome> {
+    match message {
+        WorkerMessage::HttpVideo {
+            id,
+            url,
+            title,
+            media_kind,
+            cooldown_id,
+        } => handle_http_video(spec, entry, id, url, title, media_kind, cooldown_id),
+        WorkerMessage::HttpLive { id, url, title } => handle_http_live(spec, entry, id, url, title),
+        WorkerMessage::MqttLive {
+            id,
+            title,
+            camera_id,
+            url,
+        } => handle_mqtt_live(spec, entry, id, title, camera_id, url),
+        WorkerMessage::LiveView {
+            id,
+            title,
+            live_view_id,
+        } => handle_live_view(spec, entry, id, title, live_view_id),
+        WorkerMessage::Notification {
+            id,
+            title,
+            body,
+            live_view_id,
+        } => handle_notification(spec, entry, id, title, body, live_view_id),
+        WorkerMessage::Contributions {
+            items,
+            presentation,
+        } => {
+            entry.replace_contributions(items, presentation);
+            Ok(true)
+        }
+        WorkerMessage::ActionResult { request_id, value } => {
+            handle_action_result(pending, request_id, value);
+            Ok(false)
+        }
+        WorkerMessage::ActionError { request_id, .. } => {
+            if let Some(request) = pending.remove(&request_id) {
+                let _ = request.reply.send(Err(PluginError::WorkerError));
+            }
+            Ok(false)
+        }
+        WorkerMessage::Event { name, data } => {
+            if name == "settings_choices" {
+                entry
+                    .settings_choices
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .accept(data)
+                    .map_err(|_| Outcome::Failed("worker_settings_choices_invalid"))?;
+            }
+            Ok(false)
+        }
+        WorkerMessage::Ready { .. } | WorkerMessage::ConfigurationReady { .. } => {
+            Err(Outcome::Failed("worker_duplicate_handshake"))
+        }
+    }
+}
+
 fn handle_frame(
     frame: Option<Result<WorkerMessage, &'static str>>,
     spec: &WorkerSpec,
@@ -1869,49 +2176,7 @@ fn handle_frame(
         Some(Err(code)) => return Err(Outcome::Failed(code)),
     };
     if *startup != StartupPhase::Running {
-        if Instant::now() >= startup_deadline {
-            return Err(Outcome::Failed("worker_startup_timeout"));
-        }
-        match *startup {
-            StartupPhase::Identity => validate_handshake(&spec.plugin_id, &message)
-                .map_err(|_| Outcome::Failed("worker_handshake_invalid"))?,
-            StartupPhase::Configuration => {
-                if !matches!(&message, WorkerMessage::ConfigurationReady { revision }
-                    if spec.configuration.as_ref().is_some_and(|configuration| &configuration.revision == revision))
-                {
-                    return Err(Outcome::Failed("worker_configuration_ack_invalid"));
-                }
-            }
-            StartupPhase::Running => unreachable!(),
-        }
-        let authority = entry
-            .authority
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !authority.enabled || authority.epoch != entry.epoch {
-            return Err(Outcome::Stopped);
-        }
-        if *startup == StartupPhase::Identity {
-            if let Some(configuration) = &spec.configuration {
-                pipes
-                    .configure(configuration, startup_deadline)
-                    .map_err(Outcome::Failed)?;
-                *startup = StartupPhase::Configuration;
-                return Ok(());
-            }
-        }
-        *startup = StartupPhase::Running;
-        {
-            let mut snapshot = entry
-                .snapshot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            snapshot.state = WorkerState::Running;
-            snapshot.last_error = None;
-        }
-        drop(authority);
-        (entry.changed)();
-        return Ok(());
+        return handle_startup(&message, spec, entry, startup, pipes, startup_deadline);
     }
     let authority = entry
         .authority
@@ -1920,191 +2185,7 @@ fn handle_frame(
     if !authority.enabled || authority.epoch != entry.epoch {
         return Err(Outcome::Stopped);
     }
-    let mut notify = false;
-    match message {
-        WorkerMessage::HttpVideo {
-            id,
-            url,
-            title,
-            media_kind,
-            cooldown_id,
-        } => {
-            let grant = spec
-                .http_video
-                .as_ref()
-                .ok_or(Outcome::Failed("worker_http_video_unauthorized"))?;
-            grant
-                .validate_url(&url)
-                .map_err(|_| Outcome::Failed("worker_http_video_url_invalid"))?;
-            notify = entry.queue_http_video(
-                grant,
-                id.clone(),
-                url,
-                title.clone(),
-                MediaAdmission {
-                    kind: media_kind,
-                    cooldown_id,
-                    live_preview: false,
-                },
-            );
-            if notify && spec.desktop_notifications {
-                entry.queue_notification(DesktopNotification {
-                    plugin_id: spec.plugin_id.clone(),
-                    id,
-                    title,
-                    body: if media_kind.is_video() {
-                        "Camera motion clip available"
-                    } else {
-                        "Camera snapshot available"
-                    }
-                    .into(),
-                    live_view: None,
-                });
-            }
-        }
-        WorkerMessage::HttpLive { id, url, title } => {
-            let grant = spec
-                .http_video
-                .as_ref()
-                .ok_or(Outcome::Failed("worker_http_video_unauthorized"))?;
-            grant
-                .validate_preview_url(&url)
-                .map_err(|_| Outcome::Failed("worker_http_live_url_invalid"))?;
-            notify = entry.queue_http_video(
-                grant,
-                id,
-                url,
-                title,
-                MediaAdmission {
-                    kind: HttpMediaKind::Video,
-                    cooldown_id: None,
-                    live_preview: true,
-                },
-            );
-            // The automatic preview already announces motion. A native toast
-            // for the same event would cover the camera window.
-        }
-        WorkerMessage::MqttLive {
-            id,
-            title,
-            camera_id,
-            url,
-        } => {
-            let mapping = spec
-                .live_view
-                .as_ref()
-                .ok_or(Outcome::Failed("worker_mqtt_live_unauthorized"))?;
-            let (url, grant) = mapping
-                .mqtt_preview(&camera_id, &url)
-                .map_err(|_| Outcome::Failed("worker_mqtt_live_url_invalid"))?;
-            notify = entry.queue_http_video(
-                &grant,
-                id,
-                url.into(),
-                title,
-                MediaAdmission {
-                    kind: HttpMediaKind::Video,
-                    cooldown_id: Some(format!("mqtt:{camera_id}")),
-                    live_preview: true,
-                },
-            );
-        }
-        WorkerMessage::LiveView {
-            id,
-            title,
-            live_view_id,
-        } => {
-            let mapping = spec
-                .live_view
-                .as_ref()
-                .ok_or(Outcome::Failed("worker_live_view_unauthorized"))?;
-            let preview = mapping
-                .preview(&live_view_id)
-                .map_err(|_| Outcome::Failed("worker_live_view_preview_unauthorized"))?;
-            if let Some((url, grant)) = preview {
-                notify = entry.queue_http_video(
-                    &grant,
-                    id,
-                    url.into(),
-                    title,
-                    MediaAdmission {
-                        kind: HttpMediaKind::Video,
-                        cooldown_id: Some(live_view_id),
-                        live_preview: true,
-                    },
-                );
-            }
-        }
-        WorkerMessage::Notification {
-            id,
-            title,
-            body,
-            live_view_id,
-        } => {
-            if !spec.desktop_notifications {
-                return Err(Outcome::Failed("worker_notification_unauthorized"));
-            }
-            let live_view = if let Some(id) = live_view_id {
-                let grant = spec
-                    .live_view
-                    .as_ref()
-                    .ok_or(Outcome::Failed("worker_live_view_unauthorized"))?;
-                let lease = entry
-                    .generation_lease
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone()
-                    .ok_or(Outcome::Stopped)?;
-                grant
-                    .resolve(&id)
-                    .map(|url| LiveViewRequest { lease, id, url })
-            } else {
-                None
-            };
-            notify = entry.queue_notification(DesktopNotification {
-                plugin_id: spec.plugin_id.clone(),
-                id,
-                title,
-                body,
-                live_view,
-            });
-        }
-        WorkerMessage::Contributions {
-            items,
-            presentation,
-        } => {
-            entry.replace_contributions(items, presentation);
-            notify = true;
-        }
-        WorkerMessage::ActionResult { request_id, value } => {
-            if let Some(request) = pending.remove(&request_id) {
-                let result = if Instant::now() >= request.deadline {
-                    Err(PluginError::DeadlineExceeded)
-                } else {
-                    Ok(value)
-                };
-                let _ = request.reply.send(result);
-            }
-        }
-        WorkerMessage::ActionError { request_id, .. } => {
-            if let Some(request) = pending.remove(&request_id) {
-                let _ = request.reply.send(Err(PluginError::WorkerError));
-            }
-        }
-        WorkerMessage::Event { name, data } => {
-            if name == "settings_choices" {
-                entry
-                    .settings_choices
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .accept(data)
-                    .map_err(|_| Outcome::Failed("worker_settings_choices_invalid"))?;
-            }
-        }
-        WorkerMessage::Ready { .. } | WorkerMessage::ConfigurationReady { .. } => {
-            return Err(Outcome::Failed("worker_duplicate_handshake"));
-        }
-    }
+    let notify = handle_message(message, spec, entry, pending)?;
     drop(authority);
     if notify {
         (entry.changed)();
