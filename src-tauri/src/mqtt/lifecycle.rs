@@ -2,7 +2,7 @@
 //! never share emission state; queued work cannot revive a stopped session.
 use super::{note_state_emit, InverterState};
 use crate::notification_session::SessionAppHandle;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const EMIT_INTERVAL: Duration = Duration::from_millis(500);
@@ -13,14 +13,14 @@ impl Shutdown {
         Self(tokio::sync::watch::channel(false).0, Mutex::new(()))
     }
     pub(super) fn stop(&self) {
-        let _guard = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.1.lock().unwrap_or_else(PoisonError::into_inner);
         self.0.send_replace(true);
     }
     pub(super) fn is_stopped(&self) -> bool {
         *self.0.borrow()
     }
     pub(super) fn while_running(&self, action: impl FnOnce()) {
-        let _guard = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.1.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.is_stopped() {
             action();
         }
@@ -55,14 +55,14 @@ impl StateEmitter {
         }))
     }
     pub(super) fn stop(&self) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.active = false;
         state.pending = None;
     }
     fn dispatch(&self, send: impl FnOnce()) {
         // Serialize the final delivery with stop: no trailing delivery after
         // stop returns, including already-awoken timer tasks.
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.active {
             send();
         }
@@ -73,7 +73,7 @@ impl StateEmitter {
         force: bool,
         now: Instant,
     ) -> (bool, Option<Duration>) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.active {
             return (false, None);
         }
@@ -94,7 +94,7 @@ impl StateEmitter {
         (true, None)
     }
     fn take_pending(&self) -> Option<InverterState> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.flush_scheduled = false;
         if !state.active {
             return None;
@@ -112,7 +112,10 @@ impl StateEmitter {
         force: bool,
     ) {
         if crate::app_visibility::WINDOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
-            self.0.lock().unwrap_or_else(|e| e.into_inner()).pending = None;
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending = None;
             return;
         }
         let Some(app) = app else {

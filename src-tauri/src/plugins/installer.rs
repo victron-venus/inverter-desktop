@@ -21,7 +21,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{self, Instant};
@@ -149,7 +149,7 @@ impl Drop for ManagerInner {
         let Some(lease) = self
             .lease
             .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .take()
         else {
             return;
@@ -157,7 +157,7 @@ impl Drop for ManagerInner {
         let owned = self
             .owned
             .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let lease = CleanupLease(Some(lease));
         if owned.is_empty() {
@@ -711,12 +711,16 @@ impl PackageManager {
                 .0
                 .owned
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .clone();
             for id in owned.into_keys() {
                 manager.stop_owned(&id).await?;
             }
-            let mut lease = manager.0.lease.lock().unwrap_or_else(|e| e.into_inner());
+            let mut lease = manager
+                .0
+                .lease
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if let Some(file) = lease.as_ref() {
                 // Close alone waits for any descriptors inherited by an unrelated
                 // concurrent fork. Reaping owned workers makes explicit unlock safe.
@@ -832,7 +836,7 @@ impl PackageManager {
             .0
             .owned
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(id)
             == Some(&record.active.sha256);
         if owns_version
@@ -1047,7 +1051,7 @@ impl PackageManager {
         self.0
             .owned
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(id.into(), version.sha256.clone());
         let deadline = Instant::now() + STARTUP_BUDGET;
         loop {
@@ -1084,7 +1088,7 @@ impl PackageManager {
             .0
             .owned
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .contains_key(id)
         {
             if self
@@ -1103,7 +1107,7 @@ impl PackageManager {
                 self.0
                     .owned
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .remove(id);
                 Ok(())
             }
@@ -1284,7 +1288,7 @@ impl PackageManager {
             .0
             .owned
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
         {
             let referenced = state.plugins.get(id).is_some_and(|record| {

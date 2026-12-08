@@ -61,7 +61,7 @@ pub(super) fn save(path: &Path, document: &Document) -> Result<CommitOutcome, St
     save_with(
         path,
         document,
-        |file, bytes| file.write_all(bytes),
+        File::write_all,
         File::sync_all,
         |from, to| fs::rename(from, to),
         sync_directory,
@@ -141,7 +141,7 @@ mod tests {
         let error = save_with(
             &path,
             &document,
-            |file, bytes| file.write_all(bytes),
+            File::write_all,
             File::sync_all,
             |_, _| Err(io::Error::other("injected rename failure")),
             sync_directory,
@@ -161,7 +161,7 @@ mod tests {
         let error = save_with(
             &path,
             &document,
-            |file, bytes| file.write_all(bytes),
+            File::write_all,
             File::sync_all,
             |from, to| fs::rename(from, to),
             |_| Err(io::Error::other("injected directory sync failure")),
