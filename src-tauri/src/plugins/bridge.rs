@@ -14,7 +14,7 @@ use crate::auth;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tauri::{Emitter, Manager, State};
 
@@ -1014,9 +1014,7 @@ pub(super) fn recover_session<A>(
     // Match config saves' lock order. A concurrent policy write must finish
     // before recovery samples it, or wait until this resume has completed.
     let _configuration = config_gate.lock().ok()?;
-    let _transition = session_gate
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let _transition = session_gate.lock().unwrap_or_else(PoisonError::into_inner);
     if exiting.load(Ordering::Acquire) || host.is_authorized_epoch(host.authority_epoch()) {
         return None;
     }
@@ -1049,7 +1047,7 @@ pub(crate) fn authentication_changed(app: &tauri::AppHandle) {
         let _transition = state
             .session_gate
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         // Revoke synchronously before the frontend receives auth-state-changed.
         // Resume never revives the previous epoch's processes or queued actions.
         let unlocked =
