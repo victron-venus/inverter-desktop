@@ -19,6 +19,11 @@ EVIDENCE = Path("/evidence")
 MAX_RUNTIME_FILE = 256 * 1024**2
 MAX_RETAINED_LOG = 1024**2
 SCREENSHOT_BINARY = Path("/usr/bin/import-im6.q16")
+SMOKE_HOME = '/home/smoke'
+PROFILE_ENTRY_LIMIT = 256
+PROFILE_FILE_LIMIT = 8
+PROFILE_BYTE_BUDGET = 64 * 1024
+PROFILE_TAIL_BUDGET = 16 * 1024
 
 
 def require(value, message):
@@ -126,89 +131,118 @@ def memfd_limit_probe(timeout):
 def profile_log_evidence(root):
     """Read only regular, singly linked logs through retained nofollow directories."""
     result = {'files': [], 'visited': 0, 'bytes': 0, 'truncated': False, 'errors': []}
-    def visit(directory, prefix):
-        with os.scandir(directory) as rows:
-            for row in rows:
-                if result['visited'] >= 256 or len(result['files']) >= 8:
-                    result['truncated'] = True
-                    return
-                result['visited'] += 1
-                name = prefix + row.name
-                fd = None
-                try:
-                    info = row.stat(follow_symlinks=False)
-                    if stat.S_ISDIR(info.st_mode):
-                        fd = os.open(row.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                                     dir_fd=directory)
-                        visit(fd, name + '/')
-                    elif stat.S_ISREG(info.st_mode) and '.log' in row.name:
-                        fd = os.open(row.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                                     dir_fd=directory)
-                        current = os.fstat(fd)
-                        if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
-                            continue
-                        budget = min(16*1024, 64*1024-result['bytes'])
-                        if budget <= 0:
-                            result['truncated'] = True
-                            return
-                        # Last bounded bytes often contain the startup failure.
-                        os.lseek(fd, max(0, current.st_size-budget), os.SEEK_SET)
-                        raw = os.read(fd, budget)
-                        result['bytes'] += len(raw)
-                        result['files'].append({'path': name[:512], 'size': current.st_size,
-                                                'tail_bytes': len(raw),
-                                                'tail': raw.decode('utf-8', errors='replace')})
-                except OSError as error:
-                    if len(result['errors']) < 8:
-                        result['errors'].append({'path': name[:512], 'errno': error.errno})
-                finally:
-                    if fd is not None:
-                        os.close(fd)
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        visit(fd, '')
+        visit_profile_dir(fd, '', result)
     finally:
         os.close(fd)
     return result
+
+
+def profile_budget_available(result):
+    if result['visited'] >= PROFILE_ENTRY_LIMIT or len(result['files']) >= PROFILE_FILE_LIMIT:
+        result['truncated'] = True
+        return False
+    return True
+
+
+def visit_profile_dir(directory, prefix, result):
+    """Walk one retained directory, staying inside the shared evidence budget."""
+    with os.scandir(directory) as rows:
+        for row in rows:
+            if not profile_budget_available(result):
+                return
+            result['visited'] += 1
+            visit_profile_row(directory, row, prefix + row.name, result)
+
+
+def visit_profile_row(directory, row, name, result):
+    """Inspect a single entry without following links."""
+    try:
+        info = row.stat(follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            read_profile_dir(directory, row, name, result)
+        elif stat.S_ISREG(info.st_mode) and '.log' in row.name:
+            read_profile_log(directory, row, name, result)
+    except OSError as error:
+        if len(result['errors']) < 8:
+            result['errors'].append({'path': name[:512], 'errno': error.errno})
+
+
+def read_profile_dir(directory, row, name, result):
+    fd = os.open(row.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    try:
+        visit_profile_dir(fd, name + '/', result)
+    finally:
+        os.close(fd)
+
+
+def read_profile_log(directory, row, name, result):
+    """Retain a bounded tail of one regular log, rejecting replaced files."""
+    fd = os.open(row.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        current = os.fstat(fd)
+        if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
+            return
+        budget = min(PROFILE_TAIL_BUDGET, PROFILE_BYTE_BUDGET - result['bytes'])
+        if budget <= 0:
+            result['truncated'] = True
+            return
+        # Last bounded bytes often contain the startup failure.
+        os.lseek(fd, max(0, current.st_size - budget), os.SEEK_SET)
+        raw = os.read(fd, budget)
+        result['bytes'] += len(raw)
+        result['files'].append({'path': name[:512], 'size': current.st_size,
+                                'tail_bytes': len(raw),
+                                'tail': raw.decode('utf-8', errors='replace')})
+    finally:
+        os.close(fd)
+
+
+def close_log_streams(streams, state):
+    for owned in streams:
+        try:
+            owned.close()
+        except (OSError, ValueError) as error:
+            state['error'] = type(error).__name__
+
+
+def retain_log_bytes(source, sink, state, fd):
+    """Copy one readable chunk into the retained prefix; False at end of input."""
+    data = os.read(fd, 64 * 1024)
+    if not data:
+        state['eof'] = True
+        return False
+    keep = data[:max(0, MAX_RETAINED_LOG - state['retained_bytes'])]
+    if keep:
+        sink.write(keep)
+        sink.flush()
+    state['observed_bytes'] += len(data)
+    state['retained_bytes'] += len(keep)
+    state['discarded_bytes'] += len(data) - len(keep)
+    return True
 
 
 def start_log_reader(source, sink):
     """Retain a bounded prefix while draining all remaining output without blocking it."""
     state = {'observed_bytes': 0, 'retained_bytes': 0, 'discarded_bytes': 0,
              'eof': False, 'stop_at': None, 'error': None}
-    def close_streams():
-        for owned in (source, sink):
-            try:
-                owned.close()
-            except (OSError, ValueError) as error:
-                state['error'] = type(error).__name__
     def drain():
         try:
             fd = source.fileno()
             while state['stop_at'] is None or time.monotonic() < state['stop_at']:
                 ready, _, _ = select.select([fd], [], [], .05)
-                if not ready:
-                    continue
-                data = os.read(fd, 64*1024)
-                if not data:
-                    state['eof'] = True
+                if ready and not retain_log_bytes(source, sink, state, fd):
                     break
-                keep = data[:max(0, MAX_RETAINED_LOG-state['retained_bytes'])]
-                if keep:
-                    sink.write(keep)
-                    sink.flush()
-                state['observed_bytes'] += len(data)
-                state['retained_bytes'] += len(keep)
-                state['discarded_bytes'] += len(data)-len(keep)
         except (OSError, ValueError) as error:
             state['error'] = type(error).__name__
         finally:
-            close_streams()
+            close_log_streams((source, sink), state)
     thread = threading.Thread(target=drain, daemon=True)
     try:
         thread.start()
     except BaseException:
-        close_streams()
+        close_log_streams((source, sink), state)
         raise
     return thread, state
 
@@ -238,6 +272,35 @@ def heading_colors(screenshot, evidence):
         return image.crop((crop_left, top, right, bottom)).convert('RGB').getcolors(1280 * 900)
 
 
+def accessibility_evidence(app, left):
+    """Probe the live window once; a timeout is recorded rather than raised."""
+    try:
+        found = subprocess.run([sys.executable, '-B', __file__, '--probe', str(app.pid)],
+                               capture_output=True, timeout=left(4))
+        require(len(found.stdout) <= 512 * 1024 and len(found.stderr) <= 64 * 1024,
+                'Probe output bound')
+        probe_result = dict(exit_status(found.returncode),
+                            stderr_tail=found.stderr[-4096:].decode('utf-8', errors='replace'))
+        return probe_result, json.loads(found.stdout) if found.returncode == 0 else None
+    except (subprocess.TimeoutExpired, json.JSONDecodeError) as error:
+        return {'error_type': type(error).__name__}, None
+
+
+def rendered_paint(app, screenshot_args, evidence, left, result):
+    """Screenshot the confirmed window and report whether its heading is painted."""
+    result['phase'] = 'rendered-evidence'
+    result['paint_attempts'] += 1
+    (EVIDENCE / 'accessibility.json').write_text(json.dumps(evidence, indent=2) + '\n')
+    subprocess.run(screenshot_args, check=True, timeout=left(8),
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    screenshot = (EVIDENCE / 'rendered.png').read_bytes()
+    colors = heading_colors(screenshot, evidence)
+    painted = visible_contrast(colors)
+    result['last_paint'] = {'matched': painted, 'heading_color_count': len(colors) if colors else 0}
+    require(app.poll() is None, 'Application exited during rendered evidence')
+    return painted, screenshot, len(colors) if colors else 0
+
+
 def wait_for_rendered(app, left, screenshot_args, result):
     # Accessibility can precede composited pixels. Both must pass in one attempt.
     result['readiness_attempts'] = 0
@@ -248,52 +311,51 @@ def wait_for_rendered(app, left, screenshot_args, result):
         status = app.poll()
         result['app_before_cleanup'] = exit_status(status)
         require(status is None, 'Packaged application exited before readiness')
-        try:
-            found = subprocess.run([sys.executable, '-B', __file__, '--probe', str(app.pid)],
-                                   capture_output=True, timeout=left(4))
-            require(len(found.stdout) <= 512 * 1024 and len(found.stderr) <= 64 * 1024,
-                    'Probe output bound')
-            result['last_accessibility_probe'] = dict(exit_status(found.returncode),
-                stderr_tail=found.stderr[-4096:].decode('utf-8', errors='replace'))
-            evidence = json.loads(found.stdout) if found.returncode == 0 else None
-        except (subprocess.TimeoutExpired, json.JSONDecodeError) as error:
-            result['last_accessibility_probe'] = {'error_type': type(error).__name__}
-            evidence = None
+        result['last_accessibility_probe'], evidence = accessibility_evidence(app, left)
         if evidence and evidence['pid'] == app.pid and evidence['ready']:
-            result['phase'] = 'rendered-evidence'
-            result['paint_attempts'] += 1
-            (EVIDENCE / 'accessibility.json').write_text(json.dumps(evidence, indent=2) + '\n')
-            subprocess.run(screenshot_args, check=True, timeout=left(8),
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            screenshot = (EVIDENCE / 'rendered.png').read_bytes()
-            colors = heading_colors(screenshot, evidence)
-            painted = visible_contrast(colors)
-            result['last_paint'] = {'matched': painted, 'heading_color_count': len(colors) if colors else 0}
-            require(app.poll() is None, 'Application exited during rendered evidence')
+            painted, screenshot, color_count = rendered_paint(
+                app, screenshot_args, evidence, left, result)
             if painted:
-                return evidence, screenshot, len(colors)
+                return evidence, screenshot, color_count
             result['last_readiness_mismatch'] = 'Heading screenshot is blank, unpainted or lacks contrast'
         else:
             result['last_readiness_mismatch'] = 'Exact application accessibility content is not ready'
         time.sleep(min(.25, left(1)))
 
 
-def main():
-    require(os.geteuid() != 0, "Application must run as an unprivileged user")
-    interfaces = {row.split(':', 1)[0].strip() for row in Path('/proc/net/dev').read_text().splitlines() if ':' in row}
-    require(interfaces == {'lo'}, 'Unexpected network interface')
+def network_interfaces():
+    return {row.split(':', 1)[0].strip() for row in Path('/proc/net/dev').read_text().splitlines() if ':' in row}
+
+
+def require_runtime_environment():
+    """Reject privileged or inherited host state before the disposable session starts."""
     status = Path('/proc/self/status').read_text().splitlines()
     require(next(row.split()[1] for row in status if row.startswith('CapEff:')) == '0000000000000000',
             'Runtime has effective capabilities')
-    require(os.environ.get('HOME') == '/home/smoke', "Private HOME required")
-    require(not list(Path('/home/smoke').iterdir()), "Profile is not fresh")
+    require(os.environ.get('HOME') == SMOKE_HOME, "Private HOME required")
+    require(not list(Path(SMOKE_HOME).iterdir()), "Profile is not fresh")
     require('GH_TOKEN' not in os.environ and 'GITHUB_TOKEN' not in os.environ,
             "Runtime must not receive GitHub credentials")
     for name in ('config', 'cache', 'data', 'runtime'):
-        Path('/home/smoke', name).mkdir(mode=0o700)
-    os.environ.update(XDG_CONFIG_HOME='/home/smoke/config', XDG_CACHE_HOME='/home/smoke/cache',
-                      XDG_DATA_HOME='/home/smoke/data', XDG_RUNTIME_DIR='/home/smoke/runtime',
+        Path(SMOKE_HOME, name).mkdir(mode=0o700)
+    os.environ.update(XDG_CONFIG_HOME=f'{SMOKE_HOME}/config', XDG_CACHE_HOME=f'{SMOKE_HOME}/cache',
+                      XDG_DATA_HOME=f'{SMOKE_HOME}/data', XDG_RUNTIME_DIR=f'{SMOKE_HOME}/runtime',
                       DISPLAY=':99', NO_AT_BRIDGE='0', GTK_A11Y='always', GTK_MODULES='atk-bridge')
+
+
+def require_isolated_namespaces(result):
+    require(result['net_namespace'] != os.environ['SMOKE_HOST_NET_NS'], 'Host network namespace retained')
+    require(result['mount_namespace'] != os.environ['SMOKE_HOST_MNT_NS'], 'Host mount namespace retained')
+    require(not Path('/run/dbus/system_bus_socket').exists(), 'Host system bus is visible')
+    require(not any(key.startswith(('GH_', 'GITHUB_', 'WEBKIT_DISABLE_')) for key in os.environ),
+            'Forbidden runtime environment')
+
+
+def main():
+    require(os.geteuid() != 0, "Application must run as an unprivileged user")
+    interfaces = network_interfaces()
+    require(interfaces == {'lo'}, 'Unexpected network interface')
+    require_runtime_environment()
     deadline = time.monotonic() + 120
     # Set inherited limits before any output-drain thread exists. No threaded preexec.
     child_limits()
@@ -305,11 +367,7 @@ def main():
               'retained_log_limit_bytes': MAX_RETAINED_LOG,
               'net_namespace': os.readlink('/proc/self/ns/net'),
               'mount_namespace': os.readlink('/proc/self/ns/mnt')}
-    require(result['net_namespace'] != os.environ['SMOKE_HOST_NET_NS'], 'Host network namespace retained')
-    require(result['mount_namespace'] != os.environ['SMOKE_HOST_MNT_NS'], 'Host mount namespace retained')
-    require(not Path('/run/dbus/system_bus_socket').exists(), 'Host system bus is visible')
-    require(not any(key.startswith(('GH_', 'GITHUB_', 'WEBKIT_DISABLE_')) for key in os.environ),
-            'Forbidden runtime environment')
+    require_isolated_namespaces(result)
 
     def left(cap):
         remaining = deadline - time.monotonic()
@@ -357,8 +415,8 @@ def main():
         result['memfd_limit_probe'] = memfd_limit_probe(left(5))
         result['phase'] = 'application-readiness'
         app = launch([str(executable)], 'application.log', stdin=subprocess.DEVNULL,
-                     cwd='/home/smoke')
-        evidence, screenshot, color_count = wait_for_rendered(app, left, screenshot_args, result)
+                     cwd=SMOKE_HOME)
+        _, screenshot, color_count = wait_for_rendered(app, left, screenshot_args, result)
         result.update(ready=True, rendered_heading_colors=color_count, expected_text=list(EXPECTED),
                       executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest(),
                       screenshot_sha256=hashlib.sha256(screenshot).hexdigest())
@@ -382,7 +440,7 @@ def main():
             result['app_after_cleanup'] = exit_status(app.returncode)
         if not result['ready']:
             try:
-                result['profile_log_evidence'] = profile_log_evidence('/home/smoke')
+                result['profile_log_evidence'] = profile_log_evidence(SMOKE_HOME)
             except OSError as error:
                 result['profile_log_evidence'] = {'error_type': type(error).__name__, 'errno': error.errno}
         result['app_reaped'] = bool(children) and all(p.returncode is not None for p in children)
