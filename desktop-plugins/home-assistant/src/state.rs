@@ -5,7 +5,7 @@ use crate::numeric::{self, Observation};
 use inverter_worker_protocol::Output;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -166,7 +166,7 @@ impl Book {
             &configuration.appliances,
         );
         {
-            let mut book = shared.lock().unwrap_or_else(|error| error.into_inner());
+            let mut book = shared.lock().unwrap_or_else(PoisonError::into_inner);
             book.layout = configuration.layout.clone();
             book.notifications.enabled = configuration.notify_home;
         }
