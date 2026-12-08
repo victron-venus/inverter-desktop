@@ -530,27 +530,99 @@ async fn nonnumeric_writer_rechecks_budget_and_authority_after_pending_first_wri
     }
 }
 
+/// Numeric write leases plus grant/revocation machinery for the recheck tests.
+struct NumericWriteFixture {
+    gate: Arc<WriteGate>,
+    lease: Arc<NumericLease>,
+    registry: Arc<Mutex<HashMap<String, Arc<NumericLease>>>>,
+    rejected: mpsc::Sender<String>,
+    rejections: mpsc::Receiver<String>,
+    authority: Arc<Mutex<Authority>>,
+}
+
+impl NumericWriteFixture {
+    fn new() -> Self {
+        let lease = Arc::new(NumericLease {
+            grant: number_input().number_input_grant().unwrap(),
+            revoked: watch::channel(false).0,
+        });
+        let registry = Arc::new(Mutex::new(HashMap::from([(
+            "set-number".into(),
+            lease.clone(),
+        )])));
+        let (rejected, rejections) = mpsc::channel(4);
+        Self {
+            gate: Arc::new(WriteGate::default()),
+            lease,
+            registry,
+            rejected,
+            rejections,
+            authority: Arc::new(Mutex::new(Authority {
+                enabled: true,
+                epoch: 7,
+            })),
+        }
+    }
+
+    /// Mutate grants/revocation while the writer is stalled in its first poll.
+    fn apply_grant_change(&self, change: &str) {
+        if change == "unchanged" {
+            return;
+        }
+        let _authority = self.authority.lock().unwrap();
+        let mut registry = self.registry.lock().unwrap();
+        registry.remove("set-number");
+        if change != "same-revision" {
+            self.lease.revoked.send_replace(true);
+        }
+        if change == "withdraw" {
+            return;
+        }
+        let mut grant = self.lease.grant.clone();
+        if change == "same-revision" {
+            grant.min_scaled = -30;
+        }
+        registry.insert(
+            "set-number".into(),
+            Arc::new(NumericLease {
+                grant,
+                revoked: watch::channel(false).0,
+            }),
+        );
+    }
+}
+
+/// Assert a first write was forwarded intact, or rejected before any byte.
+fn assert_first_write_outcome(
+    fixture: &mut NumericWriteFixture,
+    change: &str,
+    queued: bool,
+    bytes: &[u8],
+    prefix: usize,
+    remaining: u64,
+) {
+    if change != "unchanged" {
+        assert_eq!(bytes.len(), prefix, "{change}, queued={queued}");
+        assert_eq!(fixture.rejections.try_recv().unwrap(), "number");
+        return;
+    }
+    let frame: HostMessage = serde_json::from_slice(&bytes[prefix..]).unwrap();
+    assert!(
+        matches!(frame, HostMessage::Action { request_id, action_id, params, deadline_ms }
+        if request_id == "number" && action_id == "set-number" && params == number_params()
+            && (1..=remaining).contains(&deadline_ms))
+    );
+    assert!(fixture.rejections.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn numeric_writer_rechecks_grants_after_queueing_and_after_a_pending_first_write() {
     for queued in [false, true] {
         for change in ["withdraw", "restore", "same-revision", "unchanged"] {
-            let gate = Arc::new(WriteGate::default());
-            let lease = Arc::new(NumericLease {
-                grant: number_input().number_input_grant().unwrap(),
-                revoked: watch::channel(false).0,
-            });
-            let registry = Arc::new(Mutex::new(HashMap::from([(
-                "set-number".into(),
-                lease.clone(),
-            )])));
-            let (rejected, mut rejections) = mpsc::channel(4);
+            let mut fixture = NumericWriteFixture::new();
             let (outgoing, receiver) = mpsc::channel(4);
             let (_stop, stop_receiver) = watch::channel(false);
             let (_cancel, cancellation) = watch::channel(false);
-            let authority = Arc::new(Mutex::new(Authority {
-                enabled: true,
-                epoch: 7,
-            }));
             let control = b"earlier control frame\n";
             if queued {
                 outgoing
@@ -565,9 +637,9 @@ async fn numeric_writer_rechecks_grants_after_queueing_and_after_a_pending_first
                     action_id: "set-number".into(),
                     params: number_params(),
                     numeric: Some(NumericWriteGuard {
-                        lease: lease.clone(),
-                        registry: registry.clone(),
-                        rejected,
+                        lease: fixture.lease.clone(),
+                        registry: fixture.registry.clone(),
+                        rejected: fixture.rejected.clone(),
                     }),
                     deadline,
                     cancellation,
@@ -576,63 +648,32 @@ async fn numeric_writer_rechecks_grants_after_queueing_and_after_a_pending_first
                 .unwrap();
             drop(outgoing);
             let task = tokio::spawn(write_frames(
-                GatedWriter(gate.clone()),
+                GatedWriter(fixture.gate.clone()),
                 receiver,
                 stop_receiver,
-                authority.clone(),
+                fixture.authority.clone(),
                 7,
             ));
-            gate.polled().await;
-            if change != "unchanged" {
-                let _authority = authority.lock().unwrap();
-                let mut registry = registry.lock().unwrap();
-                registry.remove("set-number");
-                if change != "same-revision" {
-                    lease.revoked.send_replace(true);
-                }
-                if change != "withdraw" {
-                    let mut grant = lease.grant.clone();
-                    if change == "same-revision" {
-                        grant.min_scaled = -30;
-                    }
-                    registry.insert(
-                        "set-number".into(),
-                        Arc::new(NumericLease {
-                            grant,
-                            revoked: watch::channel(false).0,
-                        }),
-                    );
-                }
-            }
+            fixture.gate.polled().await;
+            fixture.apply_grant_change(change);
             // Deliberately omit a wake notification for same-revision changes:
             // the actual first poll must check the full current grant too.
             time::sleep(Duration::from_millis(25)).await;
             let remaining = deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis() as u64;
-            gate.open();
+            fixture.gate.open();
             time::timeout(Duration::from_secs(2), task)
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            let bytes = gate.state.lock().unwrap().3.clone();
+            let bytes = fixture.gate.state.lock().unwrap().3.clone();
             let prefix = if queued { control.len() } else { 0 };
             if queued {
                 assert_eq!(&bytes[..prefix], control);
             }
-            if change == "unchanged" {
-                let frame: HostMessage = serde_json::from_slice(&bytes[prefix..]).unwrap();
-                assert!(
-                    matches!(frame, HostMessage::Action { request_id, action_id, params, deadline_ms }
-                    if request_id == "number" && action_id == "set-number" && params == number_params()
-                        && (1..=remaining).contains(&deadline_ms))
-                );
-                assert!(rejections.try_recv().is_err());
-            } else {
-                assert_eq!(bytes.len(), prefix, "{change}, queued={queued}");
-                assert_eq!(rejections.try_recv().unwrap(), "number");
-            }
+            assert_first_write_outcome(&mut fixture, change, queued, &bytes, prefix, remaining);
         }
     }
 }

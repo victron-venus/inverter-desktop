@@ -675,6 +675,337 @@ async fn evaluate(window: &tauri::WebviewWindow, script: &str) -> Result<Option<
     Ok((!value.is_null()).then_some(value))
 }
 
+/// Wait until the anchor owns keyboard focus before each live scenario.
+async fn focus_anchor(anchor: &tauri::WebviewWindow) -> Result<(), String> {
+    // Each independent scenario needs a fresh focus precondition. The user
+    // may have activated another app during the preceding 15-second wait.
+    anchor
+        .set_focus()
+        .map_err(|_| "Cannot focus live scenario anchor")?;
+    until(|| Ok(anchor.is_focused().unwrap_or(false).then_some(()))).await
+}
+
+/// Find the live preview window by its expected title.
+async fn preview_window(
+    app: &tauri::AppHandle,
+    title: &str,
+) -> Result<tauri::WebviewWindow, String> {
+    until(|| {
+        Ok(app
+            .webview_windows()
+            .into_values()
+            .find(|window| window.title().is_ok_and(|value| value == title)))
+    })
+    .await
+}
+
+fn live_video(
+    options: &Options,
+    lease: &GenerationLease,
+    title: &str,
+    id: String,
+    camera: &str,
+) -> Result<QueuedHttpVideo, String> {
+    Ok(QueuedHttpVideo {
+        created: tokio::time::Instant::now(),
+        camera_id: Some(MediaCameraId::Explicit(camera.into())),
+        live_preview: true,
+        media_kind: HttpMediaKind::Video,
+        lease: lease.clone(),
+        grant: fixture_live_grant(&options.url)?,
+        id,
+        url: options.url.clone(),
+        title: title.into(),
+    })
+}
+
+/// Wait for the revoked fixture to leave the window tree and owned-work set.
+async fn await_destroyed(
+    app: &tauri::AppHandle,
+    window: &tauri::WebviewWindow,
+) -> Result<(), String> {
+    until(|| {
+        Ok(app
+            .get_webview_window(window.label())
+            .is_none()
+            .then_some(()))
+    })
+    .await
+}
+
+async fn await_no_owned_work(media: &MediaService) -> Result<(), String> {
+    until(|| Ok((!media.has_owned_work()).then_some(()))).await
+}
+
+/// Assert the frameless clip size after the platform applies its scale factor.
+fn verify_geometry(window: &tauri::WebviewWindow, geometry_json: &Value) -> Result<(), String> {
+    let scale = window
+        .scale_factor()
+        .map_err(|_| "Window scale unavailable")?;
+    let expected_w = (crate::CAMERA_VIDEO_WINDOW_W * scale).round() as u64;
+    let expected_h = (crate::CAMERA_VIDEO_WINDOW_H * scale).round() as u64;
+    if window.is_decorated().unwrap_or(true)
+        || geometry_json["width"].as_u64() != Some(expected_w)
+        || geometry_json["height"].as_u64() != Some(expected_h)
+    {
+        return Err("Live preview must match the frameless clip size".into());
+    }
+    Ok(())
+}
+
+/// Revoke a fixture that is still loading and prove it never became visible.
+async fn exercise_revoke_while_loading(
+    app: &tauri::AppHandle,
+    state: &SmokeState,
+    media: &MediaService,
+    window: &tauri::WebviewWindow,
+    lease: &GenerationLease,
+    started: tokio::time::Instant,
+    options: &Options,
+) -> Result<(), String> {
+    until(|| {
+        if window.is_visible().unwrap_or(true) {
+            return Err("Undecoded revoked fixture became visible".into());
+        }
+        Ok(state
+            .sources
+            .lock()
+            .unwrap()
+            .get(window.label())
+            .is_some_and(|start| {
+                start.elapsed() >= options.minimum_loading.max(Duration::from_secs(1))
+            })
+            .then_some(()))
+    })
+    .await?;
+    let reveal_requested = state
+        .evidence
+        .lock()
+        .unwrap()
+        .checks
+        .contains_key(&format!("reveal_command_entered:{}", window.label()));
+    if reveal_requested {
+        return Err("Stalled fixture requested reveal before revocation".into());
+    }
+    lease.revoke();
+    await_destroyed(app, window).await?;
+    await_no_owned_work(media).await?;
+    state.check(
+        "revoked_while_loading_stayed_hidden",
+        json!({"reveal_requested":reveal_requested,"visible_before_revocation":false,"elapsed_seconds":started.elapsed().as_secs_f64()}),
+    );
+    Ok(())
+}
+
+/// Wait for the preview to become visible while sampling hidden-state diagnostics.
+async fn await_live_reveal(
+    app: &tauri::AppHandle,
+    state: &SmokeState,
+    window: &tauri::WebviewWindow,
+    started: tokio::time::Instant,
+    options: &Options,
+    duplicate_during_loading: bool,
+) -> Result<(), String> {
+    let mut diagnostics = [false; 2];
+    timeout(WAIT, async {
+        loop {
+            let media_window_count = app
+                .webview_windows()
+                .values()
+                .filter(|candidate| {
+                    super::media_windows::media_id_for_label(candidate.label()).is_some()
+                })
+                .count();
+            if duplicate_during_loading && media_window_count > 1 {
+                state.check("duplicate_window_count", json!(media_window_count));
+                return Err("Same camera opened a second native window while loading".into());
+            }
+            if app.get_webview_window(window.label()).is_none() {
+                return Err(
+                    "Live preview expired without revealing media or its terminal error".into(),
+                );
+            }
+            if window.is_visible().unwrap_or(false) {
+                return Ok::<(), String>(());
+            }
+            for (index, seconds) in [3, 11].into_iter().enumerate() {
+                if options.diagnose_hidden
+                    && !diagnostics[index]
+                    && started.elapsed() >= Duration::from_secs(seconds)
+                {
+                    diagnostics[index] = true;
+                    let sample = evaluate(window, READINESS_SAMPLE).await?;
+                    state.check(
+                        &format!("hidden_loading_at_{seconds}s:{}", window.label()),
+                        json!({
+                            "sample":sample,"media_window_count":media_window_count,
+                            "visible":window.is_visible().unwrap_or(false),
+                        }),
+                    );
+                    state.persist()?;
+                }
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| "Timed out waiting for native live reveal")??;
+    Ok(())
+}
+
+/// Prove a terminal live fixture keeps its controls but never steals focus.
+async fn exercise_terminal_error(
+    app: &tauri::AppHandle,
+    state: &SmokeState,
+    media: &MediaService,
+    anchor: &tauri::WebviewWindow,
+    window: &tauri::WebviewWindow,
+    window_geometry: Value,
+    started: tokio::time::Instant,
+) -> Result<(), String> {
+    let focused = anchor.is_focused().unwrap_or(false) && !window.is_focused().unwrap_or(true);
+    let sample = evaluate(window, READINESS_SAMPLE)
+        .await?
+        .ok_or("Cannot inspect terminal live fixture")?;
+    if window.is_focused().unwrap_or(true)
+        || sample["toolbar"] != true
+        || sample["closeButton"] != true
+    {
+        return Err("Terminal live preview lost controls or anchor focus".into());
+    }
+    state.check(
+        "terminal_live_error_visible_without_focus",
+        json!({"sample":sample,"focus_preserved":focused,"geometry":window_geometry}),
+    );
+    await_destroyed(app, window).await?;
+    let seconds = started.elapsed().as_secs_f64();
+    if !(14.0..=25.0).contains(&seconds) {
+        return Err("Terminal error extended the live preview grant lifetime".into());
+    }
+    await_no_owned_work(media).await?;
+    state.check(
+        "terminal_error_kept_15_second_expiry",
+        json!({"elapsed_seconds":seconds}),
+    );
+    Ok(())
+}
+
+/// Decode a first frame and (unless the fixture is static) a changed second one.
+async fn capture_live_frames(
+    window: &tauri::WebviewWindow,
+    expected: &str,
+) -> Result<(Value, Value), String> {
+    let first = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(sample) = live_sample(window).await? {
+                break Ok::<_, String>(sample);
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| "MJPEG fixture never decoded an image")??;
+    let second = if expected == "still" {
+        Value::Null
+    } else {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                sleep(Duration::from_millis(200)).await;
+                if let Some(sample) = live_sample(window).await? {
+                    if sample["pixel"] != first["pixel"] {
+                        break Ok::<_, String>(sample);
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| "MJPEG fixture did not advance between distinct frames")??
+    };
+    Ok((first, second))
+}
+
+/// Verify an independent preview stacks under the first and closes via its control.
+async fn exercise_peer_preview(
+    app: &tauri::AppHandle,
+    state: &SmokeState,
+    media: &MediaService,
+    anchor: &tauri::WebviewWindow,
+    window: &tauri::WebviewWindow,
+    window_geometry: &Value,
+    options: &Options,
+) -> Result<(), String> {
+    // Independently leased previews share the exact same owned viewer and stack.
+    let peer_lease = GenerationLease::new("native.camera-smoke".into(), 1, 12);
+    state.leases.lock().unwrap().push(peer_lease.clone());
+    let _peer_owner = RevokeOnDrop(peer_lease.clone());
+    media
+        .try_submit(live_video(
+            options,
+            &peer_lease,
+            PEER_TITLE,
+            "native-live-peer".into(),
+            "peer",
+        )?)
+        .map_err(|_| "Cannot admit native camera peer")?;
+    let peer = until(|| {
+        Ok(app.webview_windows().into_values().find(|candidate| {
+            candidate.title().is_ok_and(|title| title == PEER_TITLE)
+                && candidate.is_visible().unwrap_or(false)
+        }))
+    })
+    .await?;
+    let peer_geometry = geometry(&peer)?;
+    let stacked = peer_geometry["x"] == window_geometry["x"]
+        && peer_geometry["y"].as_i64()
+            == window_geometry["y"]
+                .as_i64()
+                .zip(window_geometry["height"].as_i64())
+                .map(|(y, h)| y + h)
+        && peer_geometry["width"] == window_geometry["width"]
+        && peer_geometry["height"] == window_geometry["height"];
+    let peer_focus = anchor.is_focused().unwrap_or(false) && !peer.is_focused().unwrap_or(true);
+    state.check("independent_previews_shared_stack", json!({"first":window_geometry,"second":peer_geometry,"exact_order_and_size":stacked,"focus_preserved":peer_focus}));
+    if !stacked || peer.is_focused().unwrap_or(true) {
+        return Err("Independent previews did not share the same ordered stack".into());
+    }
+    // Exercise the shared Vue Close button with a live owner, not just
+    // the downloaded-media path or native destruction from the harness.
+    peer.eval("document.querySelector('button[aria-label=\"Close\"]')?.click()")
+        .map_err(|_| "Cannot activate live preview close control")?;
+    until(|| Ok(app.get_webview_window(peer.label()).is_none().then_some(()))).await?;
+    state.check("live_real_close_control_destroyed_window", json!(true));
+    Ok(())
+}
+
+/// Destroy the preview and assert its 15-second expiry bound was honoured.
+async fn finish_live_preview(
+    app: &tauri::AppHandle,
+    state: &SmokeState,
+    media: &MediaService,
+    window: &tauri::WebviewWindow,
+    lease: &GenerationLease,
+    revoke: bool,
+    started: tokio::time::Instant,
+) -> Result<(), String> {
+    if revoke {
+        lease.revoke();
+    }
+    await_destroyed(app, window).await?;
+    let seconds = started.elapsed().as_secs_f64();
+    if !revoke && !(14.0..=25.0).contains(&seconds) {
+        return Err("Live preview lifetime was not bounded to 15 seconds".into());
+    }
+    state.check(
+        if revoke {
+            "live_revocation_destroyed_window"
+        } else {
+            "live_15_second_expiry"
+        },
+        json!({"elapsed_seconds":seconds}),
+    );
+    await_no_owned_work(media).await
+}
+
 async fn exercise_live(
     app: &tauri::AppHandle,
     state: &SmokeState,
@@ -688,12 +1019,7 @@ async fn exercise_live(
         vec![(10, false)]
     };
     for (sequence, revoke) in scenarios {
-        // Each independent scenario needs a fresh focus precondition. The user
-        // may have activated another app during the preceding 15-second wait.
-        anchor
-            .set_focus()
-            .map_err(|_| "Cannot focus live scenario anchor")?;
-        until(|| Ok(anchor.is_focused().unwrap_or(false).then_some(()))).await?;
+        focus_anchor(anchor).await?;
         let lease = GenerationLease::new(PLUGIN.into(), 1, sequence);
         state.leases.lock().unwrap().push(lease.clone());
         let _owner = RevokeOnDrop(lease.clone());
@@ -704,129 +1030,45 @@ async fn exercise_live(
         };
         let started = tokio::time::Instant::now();
         media
-            .try_submit(QueuedHttpVideo {
-                created: tokio::time::Instant::now(),
-                camera_id: Some(MediaCameraId::Explicit("front".into())),
-                live_preview: true,
-                media_kind: HttpMediaKind::Video,
-                lease: lease.clone(),
-                grant: fixture_live_grant(&options.url)?,
-                id: format!("native-live-{sequence}"),
-                url: options.url.clone(),
-                title: title.into(),
-            })
+            .try_submit(live_video(
+                options,
+                &lease,
+                title,
+                format!("native-live-{sequence}"),
+                "front",
+            )?)
             .map_err(|_| "Cannot admit native live fixture")?;
-        let expected_title = title;
-        let window = until(|| {
-            Ok(app
-                .webview_windows()
-                .into_values()
-                .find(|window| window.title().is_ok_and(|title| title == expected_title)))
-        })
-        .await?;
+        let window = preview_window(app, title).await?;
         if window.is_visible().unwrap_or(true) {
             return Err("Live preview was already visible during native creation".into());
         }
         let duplicate_during_loading = !revoke && options.expected_live_outcome == "ready";
         if duplicate_during_loading {
             media
-                .try_submit(QueuedHttpVideo {
-                    created: tokio::time::Instant::now(),
-                    camera_id: Some(MediaCameraId::Explicit("front".into())),
-                    live_preview: true,
-                    media_kind: HttpMediaKind::Video,
-                    lease: lease.clone(),
-                    grant: fixture_live_grant(&options.url)?,
-                    id: "native-live-duplicate".into(),
-                    url: options.url.clone(),
-                    title: "Unexpected duplicate camera".into(),
-                })
+                .try_submit(live_video(
+                    options,
+                    &lease,
+                    "Unexpected duplicate camera",
+                    "native-live-duplicate".into(),
+                    "front",
+                )?)
                 .map_err(|_| "Duplicate fixture should be harmlessly coalesced")?;
         }
         if options.expected_live_outcome == "revoke-loading" {
-            until(|| {
-                if window.is_visible().unwrap_or(true) {
-                    return Err("Undecoded revoked fixture became visible".into());
-                }
-                Ok(state
-                    .sources
-                    .lock()
-                    .unwrap()
-                    .get(window.label())
-                    .is_some_and(|start| {
-                        start.elapsed() >= options.minimum_loading.max(Duration::from_secs(1))
-                    })
-                    .then_some(()))
-            })
-            .await?;
-            let reveal_requested = state
-                .evidence
-                .lock()
-                .unwrap()
-                .checks
-                .contains_key(&format!("reveal_command_entered:{}", window.label()));
-            if reveal_requested {
-                return Err("Stalled fixture requested reveal before revocation".into());
-            }
-            lease.revoke();
-            until(|| {
-                Ok(app
-                    .get_webview_window(window.label())
-                    .is_none()
-                    .then_some(()))
-            })
-            .await?;
-            until(|| Ok((!media.has_owned_work()).then_some(()))).await?;
-            state.check(
-                "revoked_while_loading_stayed_hidden",
-                json!({"reveal_requested":reveal_requested,"visible_before_revocation":false,"elapsed_seconds":started.elapsed().as_secs_f64()}),
-            );
-            return Ok(());
+            return exercise_revoke_while_loading(
+                app, state, media, &window, &lease, started, options,
+            )
+            .await;
         }
-        let mut diagnostics = [false; 2];
-        timeout(WAIT, async {
-            loop {
-                let media_window_count = app
-                    .webview_windows()
-                    .values()
-                    .filter(|candidate| {
-                        super::media_windows::media_id_for_label(candidate.label()).is_some()
-                    })
-                    .count();
-                if duplicate_during_loading && media_window_count > 1 {
-                    state.check("duplicate_window_count", json!(media_window_count));
-                    return Err("Same camera opened a second native window while loading".into());
-                }
-                if app.get_webview_window(window.label()).is_none() {
-                    return Err(
-                        "Live preview expired without revealing media or its terminal error".into(),
-                    );
-                }
-                if window.is_visible().unwrap_or(false) {
-                    return Ok::<(), String>(());
-                }
-                for (index, seconds) in [3, 11].into_iter().enumerate() {
-                    if options.diagnose_hidden
-                        && !diagnostics[index]
-                        && started.elapsed() >= Duration::from_secs(seconds)
-                    {
-                        diagnostics[index] = true;
-                        let sample = evaluate(&window, READINESS_SAMPLE).await?;
-                        state.check(
-                            &format!("hidden_loading_at_{seconds}s:{}", window.label()),
-                            json!({
-                                "sample":sample,"media_window_count":media_window_count,
-                                "visible":window.is_visible().unwrap_or(false),
-                            }),
-                        );
-                        state.persist()?;
-                    }
-                }
-                sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .map_err(|_| "Timed out waiting for native live reveal")??;
+        await_live_reveal(
+            app,
+            state,
+            &window,
+            started,
+            options,
+            duplicate_during_loading,
+        )
+        .await?;
         if duplicate_during_loading {
             state.check(
                 "same_camera_duplicate_while_loading_suppressed",
@@ -834,77 +1076,20 @@ async fn exercise_live(
             );
         }
         let window_geometry = geometry(&window)?;
-        let scale = window
-            .scale_factor()
-            .map_err(|_| "Window scale unavailable")?;
-        if window.is_decorated().unwrap_or(true)
-            || window_geometry["width"].as_u64()
-                != Some((crate::CAMERA_VIDEO_WINDOW_W * scale).round() as u64)
-            || window_geometry["height"].as_u64()
-                != Some((crate::CAMERA_VIDEO_WINDOW_H * scale).round() as u64)
-        {
-            return Err("Live preview must match the frameless clip size".into());
-        }
+        verify_geometry(&window, &window_geometry)?;
         if !matches!(options.expected_live_outcome.as_str(), "ready" | "still") {
-            let focused =
-                anchor.is_focused().unwrap_or(false) && !window.is_focused().unwrap_or(true);
-            let sample = evaluate(&window, READINESS_SAMPLE)
-                .await?
-                .ok_or("Cannot inspect terminal live fixture")?;
-            if window.is_focused().unwrap_or(true)
-                || sample["toolbar"] != true
-                || sample["closeButton"] != true
-            {
-                return Err("Terminal live preview lost controls or anchor focus".into());
-            }
-            state.check(
-                "terminal_live_error_visible_without_focus",
-                json!({"sample":sample,"focus_preserved":focused,"geometry":window_geometry}),
-            );
-            until(|| {
-                Ok(app
-                    .get_webview_window(window.label())
-                    .is_none()
-                    .then_some(()))
-            })
-            .await?;
-            let seconds = started.elapsed().as_secs_f64();
-            if !(14.0..=25.0).contains(&seconds) {
-                return Err("Terminal error extended the live preview grant lifetime".into());
-            }
-            until(|| Ok((!media.has_owned_work()).then_some(()))).await?;
-            state.check(
-                "terminal_error_kept_15_second_expiry",
-                json!({"elapsed_seconds":seconds}),
-            );
-            return Ok(());
+            return exercise_terminal_error(
+                app,
+                state,
+                media,
+                anchor,
+                &window,
+                window_geometry,
+                started,
+            )
+            .await;
         }
-        let first = timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(sample) = live_sample(&window).await? {
-                    break Ok::<_, String>(sample);
-                }
-                sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .map_err(|_| "MJPEG fixture never decoded an image")??;
-        let second = if options.expected_live_outcome == "still" {
-            Value::Null
-        } else {
-            timeout(Duration::from_secs(5), async {
-                loop {
-                    sleep(Duration::from_millis(200)).await;
-                    if let Some(sample) = live_sample(&window).await? {
-                        if sample["pixel"] != first["pixel"] {
-                            break Ok::<_, String>(sample);
-                        }
-                    }
-                }
-            })
-            .await
-            .map_err(|_| "MJPEG fixture did not advance between distinct frames")??
-        };
+        let (first, second) = capture_live_frames(&window, &options.expected_live_outcome).await?;
         if first["toolbar"] != true || first["closeButton"] != true {
             return Err("Live preview is missing the shared camera controls".into());
         }
@@ -922,75 +1107,18 @@ async fn exercise_live(
             return Err("Live preview stole focus from the native anchor".into());
         }
         if !revoke {
-            // Independently leased previews share the exact same owned viewer and stack.
-            let peer_lease = GenerationLease::new("native.camera-smoke".into(), 1, 12);
-            state.leases.lock().unwrap().push(peer_lease.clone());
-            let _peer_owner = RevokeOnDrop(peer_lease.clone());
-            media
-                .try_submit(QueuedHttpVideo {
-                    created: tokio::time::Instant::now(),
-                    camera_id: Some(MediaCameraId::Explicit("peer".into())),
-                    live_preview: true,
-                    media_kind: HttpMediaKind::Video,
-                    lease: peer_lease.clone(),
-                    grant: fixture_live_grant(&options.url)?,
-                    id: "native-live-peer".into(),
-                    url: options.url.clone(),
-                    title: PEER_TITLE.into(),
-                })
-                .map_err(|_| "Cannot admit native camera peer")?;
-            let peer = until(|| {
-                Ok(app.webview_windows().into_values().find(|candidate| {
-                    candidate.title().is_ok_and(|title| title == PEER_TITLE)
-                        && candidate.is_visible().unwrap_or(false)
-                }))
-            })
+            exercise_peer_preview(
+                app,
+                state,
+                media,
+                anchor,
+                &window,
+                &window_geometry,
+                options,
+            )
             .await?;
-            let peer_geometry = geometry(&peer)?;
-            let stacked = peer_geometry["x"] == window_geometry["x"]
-                && peer_geometry["y"].as_i64()
-                    == window_geometry["y"]
-                        .as_i64()
-                        .zip(window_geometry["height"].as_i64())
-                        .map(|(y, h)| y + h)
-                && peer_geometry["width"] == window_geometry["width"]
-                && peer_geometry["height"] == window_geometry["height"];
-            let peer_focus =
-                anchor.is_focused().unwrap_or(false) && !peer.is_focused().unwrap_or(true);
-            state.check("independent_previews_shared_stack", json!({"first":window_geometry,"second":peer_geometry,"exact_order_and_size":stacked,"focus_preserved":peer_focus}));
-            if !stacked || peer.is_focused().unwrap_or(true) {
-                return Err("Independent previews did not share the same ordered stack".into());
-            }
-            // Exercise the shared Vue Close button with a live owner, not just
-            // the downloaded-media path or native destruction from the harness.
-            peer.eval("document.querySelector('button[aria-label=\"Close\"]')?.click()")
-                .map_err(|_| "Cannot activate live preview close control")?;
-            until(|| Ok(app.get_webview_window(peer.label()).is_none().then_some(()))).await?;
-            state.check("live_real_close_control_destroyed_window", json!(true));
         }
-        if revoke {
-            lease.revoke();
-        }
-        until(|| {
-            Ok(app
-                .get_webview_window(window.label())
-                .is_none()
-                .then_some(()))
-        })
-        .await?;
-        let seconds = started.elapsed().as_secs_f64();
-        if !revoke && !(14.0..=25.0).contains(&seconds) {
-            return Err("Live preview lifetime was not bounded to 15 seconds".into());
-        }
-        state.check(
-            if revoke {
-                "live_revocation_destroyed_window"
-            } else {
-                "live_15_second_expiry"
-            },
-            json!({"elapsed_seconds":seconds}),
-        );
-        until(|| Ok((!media.has_owned_work()).then_some(()))).await?;
+        finish_live_preview(app, state, media, &window, &lease, revoke, started).await?;
     }
     Ok(())
 }
