@@ -142,6 +142,44 @@ or start workers.";
         Ok((unsigned, values))
     }
 
+    fn reject_symlink_components(path: &Path) -> Result<(), String> {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|_| "cannot locate working directory")?
+                .join(path)
+        };
+        let mut checked = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir => checked.push(component.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    return Err("input paths must not contain parent traversal".into())
+                }
+                Component::Normal(name) => {
+                    checked.push(name);
+                    let metadata =
+                        fs::symlink_metadata(&checked).map_err(|_| "cannot inspect input path")?;
+                    #[cfg(windows)]
+                    let is_link = {
+                        use std::os::windows::fs::MetadataExt;
+                        metadata.file_attributes() & 0x400 != 0
+                    };
+                    #[cfg(not(windows))]
+                    let is_link = metadata.file_type().is_symlink();
+                    if is_link {
+                        return Err(
+                            "input paths and their parents must not be symlinks or reparse points"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -211,45 +249,6 @@ or start workers.";
                 assert!(options(&arguments).is_err());
             }
         }
-    }
-
-    fn reject_symlink_components(path: &Path) -> Result<(), String> {
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|_| "cannot locate working directory")?
-                .join(path)
-        };
-        let mut checked = PathBuf::new();
-        for component in absolute.components() {
-            match component {
-                Component::Prefix(_) | Component::RootDir => checked.push(component.as_os_str()),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    return Err("input paths must not contain parent traversal".into())
-                }
-                Component::Normal(name) => {
-                    checked.push(name);
-                    let metadata =
-                        fs::symlink_metadata(&checked).map_err(|_| "cannot inspect input path")?;
-                    #[cfg(windows)]
-                    let is_link = {
-                        use std::os::windows::fs::MetadataExt;
-                        metadata.file_attributes() & 0x400 != 0
-                    };
-                    #[cfg(not(windows))]
-                    let is_link = metadata.file_type().is_symlink();
-                    if is_link {
-                        return Err(
-                            "input paths and their parents must not be symlinks or reparse points"
-                                .into(),
-                        );
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 }
 

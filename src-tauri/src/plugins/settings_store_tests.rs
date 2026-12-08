@@ -1,5 +1,11 @@
-use super::*;
+use super::{
+    encrypt, fs, sha256_hex, Arc, BTreeMap, BTreeSet, OpenOptions, Path, SettingsData,
+    SettingsRecord, SettingsStore, MAGIC, MAX_PENDING_FILES, MAX_SETTINGS_FILE_BYTES,
+    MAX_SETTINGS_PLAINTEXT_BYTES, MAX_SETTINGS_RECORDS, NONCE_BYTES, PENDING_PREFIX, TAG_BYTES,
+};
+use rand::RngExt;
 use serde_json::json;
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PLUGIN: &str = "test.settings";

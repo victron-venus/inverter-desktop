@@ -1,7 +1,18 @@
-use super::*;
+use super::{
+    advertises, handle_control, mpsc, oneshot, time, wait_stopped, watch, write_frames,
+    ActionBudget, Arc, AsyncWrite, AtomicBool, Authority, Control, Duration, HashMap, HostMessage,
+    HttpMediaKind, HttpVideoGrant, Instant, MediaAdmission, MediaCameraId, Mutex, NumericLease,
+    NumericWriteGuard, Ordering, Outgoing, PathBuf, PluginError, PluginHost, PluginSnapshot, Poll,
+    Value, WorkerConfiguration, WorkerEntry, WorkerPipes, WorkerSpec, WorkerState,
+    HTTP_VIDEO_QUEUE_CAPACITY, LIVE_PREVIEW_DELIVERY_TTL, MAX_IN_FLIGHT, MAX_RESTARTS, MAX_WORKERS,
+    NOTIFICATIONS_GLOBAL_PER_MINUTE, NOTIFICATIONS_PER_WORKER_PER_MINUTE, NOTIFICATION_DEDUP_TTL,
+    NOTIFICATION_DELIVERY_TTL, NOTIFICATION_QUEUE_CAPACITY, PIPE_QUEUE_CAPACITY, STOP_GRACE,
+};
+use crate::plugins::protocol::DashboardContribution;
 use serde_json::json;
 use std::pin::Pin;
 use std::sync::OnceLock;
+use tokio::io::AsyncReadExt;
 
 const TEST_PLUGIN: &str = "test.fixture";
 
