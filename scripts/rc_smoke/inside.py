@@ -207,7 +207,7 @@ def close_log_streams(streams, state):
             state['error'] = type(error).__name__
 
 
-def retain_log_bytes(source, sink, state, fd):
+def retain_log_bytes(sink, state, fd):
     """Copy one readable chunk into the retained prefix; False at end of input."""
     data = os.read(fd, 64 * 1024)
     if not data:
@@ -232,7 +232,7 @@ def start_log_reader(source, sink):
             fd = source.fileno()
             while state['stop_at'] is None or time.monotonic() < state['stop_at']:
                 ready, _, _ = select.select([fd], [], [], .05)
-                if ready and not retain_log_bytes(source, sink, state, fd):
+                if ready and not retain_log_bytes(sink, state, fd):
                     break
         except (OSError, ValueError) as error:
             state['error'] = type(error).__name__

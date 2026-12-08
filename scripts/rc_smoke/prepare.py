@@ -165,9 +165,25 @@ def reviewed_binding(path):
     return binding
 
 
+def confined_binding(value):
+    """Require the reviewed binding argument to stay inside this checkout."""
+    root = Path.cwd().resolve(strict=True)
+    candidate = value if value.is_absolute() else root / value
+    require(".." not in candidate.parts,
+            "Binding path must not traverse parent directories")
+    resolved = candidate.resolve(strict=True)
+    require(resolved.is_relative_to(root), "Binding path must stay inside the checkout")
+    # Permit system aliases above the checkout, but refuse caller symlinks within it.
+    for component in (candidate, *candidate.parents):
+        require(not (component.is_symlink() and component.resolve().is_relative_to(root)),
+                "Binding path must not contain a symlink")
+    require(resolved.is_file(), "Binding path must name a regular file")
+    return resolved
+
+
 def main():
     require(sys.platform == 'linux', 'Artifact smoke preparation is hosted Linux only')
-    binding = reviewed_binding(Path(sys.argv[1]))
+    binding = reviewed_binding(confined_binding(Path(sys.argv[1])))
     root = Path(sys.argv[2]).resolve()
     root.mkdir(exist_ok=False, parents=True)
     prior = signal.getsignal(signal.SIGALRM)
