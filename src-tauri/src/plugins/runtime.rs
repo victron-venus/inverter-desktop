@@ -19,7 +19,7 @@ use std::future::poll_fn;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -250,11 +250,11 @@ impl WorkerEntry {
         *self
             .settings_choices
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = super::settings_choices::Catalog::default();
+            .unwrap_or_else(PoisonError::into_inner) = super::settings_choices::Catalog::default();
         for (_, lease) in self
             .numeric
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .drain()
         {
             lease.revoked.send_replace(true);
@@ -262,18 +262,18 @@ impl WorkerEntry {
         if let Some(lease) = self
             .generation_lease
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
         {
             lease.revoke();
         }
         self.snapshot
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .instance_id = None;
         self.http_videos
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .pending
             .clear();
     }
@@ -301,7 +301,7 @@ impl WorkerEntry {
         } else {
             None
         };
-        let snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
         if snapshot.state != WorkerState::Running
             || *self.stop.borrow()
             || self.reaped.load(Ordering::Acquire)
@@ -311,12 +311,15 @@ impl WorkerEntry {
         let lease = self
             .generation_lease
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let Some(lease) = lease.filter(GenerationLease::is_active) else {
             return false;
         };
-        let mut state = self.http_videos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self
+            .http_videos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         state
             .pending
@@ -365,14 +368,17 @@ impl WorkerEntry {
     }
 
     fn authorized(&self) -> bool {
-        let authority = self.authority.lock().unwrap_or_else(|e| e.into_inner());
+        let authority = self
+            .authority
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         authority.enabled && authority.epoch == self.epoch
     }
 
     fn snapshot(&self) -> PluginSnapshot {
         self.snapshot
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
@@ -382,7 +388,7 @@ impl WorkerEntry {
         items: Vec<DashboardContribution>,
         presentation: Vec<super::presentation::Presentation>,
     ) {
-        let mut registry = self.numeric.lock().unwrap_or_else(|e| e.into_inner());
+        let mut registry = self.numeric.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next = HashMap::new();
         for grant in items
             .iter()
@@ -407,19 +413,19 @@ impl WorkerEntry {
             previous.revoked.send_replace(true);
         }
         *registry = next;
-        let mut snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
         snapshot.contributions = items;
         snapshot.presentation = presentation;
     }
 
     fn update(&self, update: impl FnOnce(&mut PluginSnapshot)) {
         {
-            let mut snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut snapshot = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
             update(&mut snapshot);
             if snapshot.state != WorkerState::Running {
                 self.notifications
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .pending
                     .clear();
             }
@@ -430,14 +436,17 @@ impl WorkerEntry {
     /// Called with the authority guard held. Bounds and deduplication are local
     /// to this worker registration; automatic restarts retain its recent IDs.
     fn queue_notification(&self, notification: DesktopNotification) -> bool {
-        let snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
         if snapshot.state != WorkerState::Running
             || *self.stop.borrow()
             || self.reaped.load(Ordering::Acquire)
         {
             return false;
         }
-        let mut state = self.notifications.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self
+            .notifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         state
             .seen
@@ -455,7 +464,7 @@ impl WorkerEntry {
         let mut global = self
             .notification_rate
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         global.refresh();
         if global.count >= NOTIFICATIONS_GLOBAL_PER_MINUTE {
             return false;
@@ -495,7 +504,7 @@ impl Drop for HostInner {
         for entry in self
             .entries
             .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
         {
             entry.revoke_generation();
@@ -533,13 +542,17 @@ impl PluginHost {
         self.0
             .authority
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .epoch
     }
 
     /// Check the authority captured before an asynchronous package operation.
     pub fn is_authorized_epoch(&self, epoch: u64) -> bool {
-        let authority = self.0.authority.lock().unwrap_or_else(|e| e.into_inner());
+        let authority = self
+            .0
+            .authority
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         !self.0.stopped.load(Ordering::Acquire) && authority.enabled && authority.epoch == epoch
     }
 
@@ -550,7 +563,11 @@ impl PluginHost {
         epoch: u64,
         commit: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let authority = self.0.authority.lock().unwrap_or_else(|e| e.into_inner());
+        let authority = self
+            .0
+            .authority
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if self.0.stopped.load(Ordering::Acquire) || !authority.enabled || authority.epoch != epoch
         {
             return Err("Plugin operation authorization changed".into());
@@ -563,7 +580,7 @@ impl PluginHost {
             .0
             .entries
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .map(|entry| entry.snapshot())
             .collect();
@@ -576,13 +593,13 @@ impl PluginHost {
         self.0
             .entries
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .any(|entry| {
                 !entry
                     .notifications
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .pending
                     .is_empty()
             })
@@ -592,13 +609,24 @@ impl PluginHost {
         &self,
         plugin_id: &str,
     ) -> Result<super::settings_choices::Snapshot, PluginError> {
-        let authority = self.0.authority.lock().unwrap_or_else(|e| e.into_inner());
+        let authority = self
+            .0
+            .authority
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if !authority.enabled || self.0.stopped.load(Ordering::Acquire) {
             return Err(PluginError::HostStopped);
         }
-        let entries = self.0.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = self
+            .0
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let entry = entries.get(plugin_id).ok_or(PluginError::UnknownPlugin)?;
-        let snapshot = entry.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = entry
+            .snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if entry.epoch != authority.epoch
             || snapshot.state != WorkerState::Running
             || *entry.stop.borrow()
@@ -608,7 +636,7 @@ impl PluginHost {
         let snapshot = entry
             .settings_choices
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .snapshot();
         Ok(snapshot)
     }
@@ -626,7 +654,7 @@ impl PluginHost {
             .0
             .entries
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .cloned()
             .collect();
@@ -635,17 +663,24 @@ impl PluginHost {
             for _ in 0..NOTIFICATION_QUEUE_CAPACITY {
                 // Release authority between submissions so a slow native
                 // notification service does not turn a batch into one lock hold.
-                let authority = self.0.authority.lock().unwrap_or_else(|e| e.into_inner());
+                let authority = self
+                    .0
+                    .authority
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 // Check before taking an entry snapshot: media inspection takes
                 // the entries lock, which precedes snapshots in host lock order.
                 if self.has_pending_http_videos() {
                     return delivered;
                 }
-                let snapshot = entry.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                let snapshot = entry
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 let Some(queued) = entry
                     .notifications
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .pending
                     .pop_front()
                 else {
@@ -674,13 +709,13 @@ impl PluginHost {
         self.0
             .entries
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .any(|entry| {
                 !entry
                     .http_videos
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .pending
                     .is_empty()
             })
@@ -689,18 +724,29 @@ impl PluginHost {
     /// Drain at most four items per registered worker. Callers perform live app
     /// authentication first and retain/recheck the returned lease throughout I/O.
     pub(crate) fn take_http_video_requests(&self) -> Vec<QueuedHttpVideo> {
-        let authority = self.0.authority.lock().unwrap_or_else(|e| e.into_inner());
+        let authority = self
+            .0
+            .authority
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut requests = Vec::new();
-        let entries = self.0.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = self
+            .0
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for entry in entries.values() {
             let snapshot = entry.snapshot();
             let instance = entry
                 .generation_lease
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()
                 .map(GenerationLease::instance_id);
-            let mut state = entry.http_videos.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = entry
+                .http_videos
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             while let Some(request) = state.pending.pop_front() {
                 if !self.0.stopped.load(Ordering::Acquire)
                     && authority.enabled
@@ -759,7 +805,11 @@ impl PluginHost {
         {
             return Err(PluginError::InvalidWorker);
         }
-        let authority = self.0.authority.lock().unwrap_or_else(|e| e.into_inner());
+        let authority = self
+            .0
+            .authority
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if !authority.enabled || expected_epoch.is_some_and(|epoch| epoch != authority.epoch) {
             return Err(PluginError::Unavailable);
         }
@@ -793,7 +843,11 @@ impl PluginHost {
             notification_rate: self.0.notification_rate.clone(),
         });
         {
-            let mut entries = self.0.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = self
+                .0
+                .entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if self.0.stopped.load(Ordering::Acquire) {
                 return Err(PluginError::HostStopped);
             }
@@ -809,7 +863,7 @@ impl PluginHost {
                 entry
                     .snapshot
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .generation = previous.snapshot().generation;
             }
             if !entries.contains_key(&spec.plugin_id) && entries.len() >= MAX_WORKERS {
@@ -821,7 +875,7 @@ impl PluginHost {
                 supervise(spec, task_entry, receiver, stop_receiver).await;
                 let _ = finished.send(true);
             });
-            *entry.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+            *entry.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
         }
         drop(authority);
         (self.0.changed)();
@@ -918,7 +972,10 @@ impl PluginHost {
         let (reply, response) = oneshot::channel();
         let (cancel, cancellation) = watch::channel(false);
         {
-            let authority = entry.authority.lock().unwrap_or_else(|e| e.into_inner());
+            let authority = entry
+                .authority
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if self.0.stopped.load(Ordering::Acquire) {
                 return Err(PluginError::HostStopped);
             }
@@ -937,7 +994,7 @@ impl PluginHost {
             let numeric = entry
                 .numeric
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .get(action_id)
                 .cloned();
             entry
@@ -977,7 +1034,11 @@ impl PluginHost {
     pub async fn stop(&self, plugin_id: &str) -> Result<(), PluginError> {
         let entry = self.entry(plugin_id)?;
         {
-            let _authority = self.0.authority.lock().unwrap_or_else(|e| e.into_inner());
+            let _authority = self
+                .0
+                .authority
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             entry.revoke_generation();
             let _ = entry.stop.send(true);
         }
@@ -993,7 +1054,11 @@ impl PluginHost {
     pub async fn remove(&self, plugin_id: &str) -> Result<(), PluginError> {
         let entry = self.entry(plugin_id)?;
         {
-            let _authority = self.0.authority.lock().unwrap_or_else(|e| e.into_inner());
+            let _authority = self
+                .0
+                .authority
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             entry.revoke_generation();
             let _ = entry.stop.send(true);
         }
@@ -1002,7 +1067,11 @@ impl PluginHost {
             return Err(PluginError::WorkerError);
         }
         {
-            let mut entries = self.0.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = self
+                .0
+                .entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             match entries.get(plugin_id) {
                 Some(current) if Arc::ptr_eq(current, &entry) => {
                     entries.remove(plugin_id);
@@ -1024,7 +1093,11 @@ impl PluginHost {
     /// Return this revocation's exact epoch, even if another session changes
     /// authority before this caller can perform its follow-up work.
     pub(crate) fn revoke_epoch(&self) -> u64 {
-        let mut authority = self.0.authority.lock().unwrap_or_else(|e| e.into_inner());
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         authority.enabled = false;
         authority.epoch = authority.epoch.wrapping_add(1);
         let epoch = authority.epoch;
@@ -1032,21 +1105,24 @@ impl PluginHost {
             .0
             .entries
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .cloned()
             .collect();
         for entry in entries {
             entry.revoke_generation();
             let _ = entry.stop.send(true);
-            let mut snapshot = entry.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut snapshot = entry
+                .snapshot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             snapshot.state = WorkerState::Stopped;
             snapshot.contributions.clear();
             snapshot.presentation.clear();
             entry
                 .notifications
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .pending
                 .clear();
         }
@@ -1057,7 +1133,11 @@ impl PluginHost {
 
     /// Resume native registration after a newly authorized session, without restarting workers.
     pub fn resume(&self) {
-        let mut authority = self.0.authority.lock().unwrap_or_else(|e| e.into_inner());
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if !self.0.stopped.load(Ordering::Acquire) {
             authority.enabled = true;
         }
@@ -1066,7 +1146,11 @@ impl PluginHost {
     /// Resume only the session transition that captured `epoch`; an older
     /// unlock continuation must never undo a newer logout or terminal shutdown.
     pub(crate) fn resume_in_epoch(&self, epoch: u64) -> bool {
-        let mut authority = self.0.authority.lock().unwrap_or_else(|e| e.into_inner());
+        let mut authority = self
+            .0
+            .authority
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if self.0.stopped.load(Ordering::Acquire) || authority.epoch != epoch {
             return false;
         }
@@ -1081,7 +1165,7 @@ impl PluginHost {
             .0
             .entries
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .cloned()
             .collect();
@@ -1093,11 +1177,15 @@ impl PluginHost {
     /// Wait only for revoked generations, without changing a newer authenticated session.
     pub async fn wait_revoked(&self) {
         let entries: Vec<_> = {
-            let authority = self.0.authority.lock().unwrap_or_else(|e| e.into_inner());
+            let authority = self
+                .0
+                .authority
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             self.0
                 .entries
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .values()
                 .filter(|entry| !authority.enabled || entry.epoch != authority.epoch)
                 .cloned()
@@ -1118,7 +1206,7 @@ impl PluginHost {
         self.0
             .entries
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(id)
             .cloned()
             .ok_or(PluginError::UnknownPlugin)
@@ -1128,7 +1216,11 @@ impl PluginHost {
 async fn wait_stopped(entry: &WorkerEntry) {
     let mut done = entry.done.clone();
     let _ = done.wait_for(|finished| *finished).await;
-    let task = entry.task.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let task = entry
+        .task
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
     if let Some(task) = task {
         let _ = task.await;
     }
@@ -1241,7 +1333,7 @@ async fn write_frames<W: AsyncWrite + Unpin>(
         match message {
             Outgoing::Configuration { encoded, deadline } => {
                 let authorized = {
-                    let guard = authority.lock().unwrap_or_else(|e| e.into_inner());
+                    let guard = authority.lock().unwrap_or_else(PoisonError::into_inner);
                     guard.enabled && guard.epoch == epoch
                 };
                 if !authorized || *stop.borrow() {
@@ -1275,7 +1367,7 @@ async fn write_frames<W: AsyncWrite + Unpin>(
                 mut cancellation,
             } => {
                 let authorized = {
-                    let guard = authority.lock().unwrap_or_else(|e| e.into_inner());
+                    let guard = authority.lock().unwrap_or_else(PoisonError::into_inner);
                     guard.enabled && guard.epoch == epoch
                 };
                 if !authorized
@@ -1304,13 +1396,13 @@ async fn write_frames<W: AsyncWrite + Unpin>(
                             // A Pending write has emitted no bytes. Recheck and
                             // re-encode on every poll, under the same locks used
                             // for revocation, until the first byte is accepted.
-                            let authority = authority.lock().unwrap_or_else(|e| e.into_inner());
+                            let authority = authority.lock().unwrap_or_else(PoisonError::into_inner);
                             if !authority.enabled || authority.epoch != epoch
                                 || *stop_check.borrow() || *cancel_check.borrow()
                             {
                                 return Poll::Ready(Err("worker_write_cancelled"));
                             }
-                            let registry = numeric.registry.lock().unwrap_or_else(|e| e.into_inner());
+                            let registry = numeric.registry.lock().unwrap_or_else(PoisonError::into_inner);
                             if !current_numeric(&registry, &numeric.lease, &params) {
                                 return Poll::Ready(Ok(FirstWrite::Rejected));
                             }
@@ -1362,7 +1454,7 @@ async fn write_frames<W: AsyncWrite + Unpin>(
                     result = poll_fn(|context| {
                         // Pending accepts no bytes, so backpressure must not
                         // preserve a previously encoded relative deadline.
-                        let authority = authority.lock().unwrap_or_else(|e| e.into_inner());
+                        let authority = authority.lock().unwrap_or_else(PoisonError::into_inner);
                         if !authority.enabled || authority.epoch != epoch
                             || *stop_check.borrow() || *cancel_check.borrow()
                         {
@@ -1515,12 +1607,18 @@ fn spawn_generation(
     entry: &WorkerEntry,
     restart_count: u32,
 ) -> Result<Option<(Child, RevokeOnDrop)>, &'static str> {
-    let authority = entry.authority.lock().unwrap_or_else(|e| e.into_inner());
+    let authority = entry
+        .authority
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if !authority.enabled || authority.epoch != entry.epoch || *entry.stop.borrow() {
         return Ok(None);
     }
     {
-        let mut snapshot = entry.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = entry
+            .snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         snapshot.state = if restart_count == 0 {
             WorkerState::Starting
         } else {
@@ -1551,11 +1649,11 @@ fn spawn_generation(
     *entry
         .generation_lease
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(lease);
+        .unwrap_or_else(PoisonError::into_inner) = Some(lease);
     entry
         .snapshot
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .instance_id = Some(instance_id);
     entry.reaped.store(false, Ordering::Release);
     drop(authority);
@@ -1786,7 +1884,10 @@ fn handle_frame(
             }
             StartupPhase::Running => unreachable!(),
         }
-        let authority = entry.authority.lock().unwrap_or_else(|e| e.into_inner());
+        let authority = entry
+            .authority
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if !authority.enabled || authority.epoch != entry.epoch {
             return Err(Outcome::Stopped);
         }
@@ -1801,7 +1902,10 @@ fn handle_frame(
         }
         *startup = StartupPhase::Running;
         {
-            let mut snapshot = entry.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut snapshot = entry
+                .snapshot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             snapshot.state = WorkerState::Running;
             snapshot.last_error = None;
         }
@@ -1809,7 +1913,10 @@ fn handle_frame(
         (entry.changed)();
         return Ok(());
     }
-    let authority = entry.authority.lock().unwrap_or_else(|e| e.into_inner());
+    let authority = entry
+        .authority
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if !authority.enabled || authority.epoch != entry.epoch {
         return Err(Outcome::Stopped);
     }
@@ -1945,7 +2052,7 @@ fn handle_frame(
                 let lease = entry
                     .generation_lease
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .clone()
                     .ok_or(Outcome::Stopped)?;
                 grant
@@ -1989,7 +2096,7 @@ fn handle_frame(
                 entry
                     .settings_choices
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .accept(data)
                     .map_err(|_| Outcome::Failed("worker_settings_choices_invalid"))?;
             }
@@ -2031,7 +2138,10 @@ fn handle_control(
             worker_deadline,
             reply,
         } => {
-            let authority = entry.authority.lock().unwrap_or_else(|e| e.into_inner());
+            let authority = entry
+                .authority
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let error = if !authority.enabled
                 || authority.epoch != entry.epoch
                 || !ready
@@ -2043,7 +2153,7 @@ fn handle_control(
             } else if !advertises(&entry.snapshot().contributions, &action_id, &params)
                 || numeric.as_ref().is_some_and(|lease| {
                     !current_numeric(
-                        &entry.numeric.lock().unwrap_or_else(|e| e.into_inner()),
+                        &entry.numeric.lock().unwrap_or_else(PoisonError::into_inner),
                         lease,
                         &params,
                     )
@@ -2052,7 +2162,7 @@ fn handle_control(
                     && entry
                         .numeric
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .contains_key(&action_id))
             {
                 Some(PluginError::UnknownAction)
