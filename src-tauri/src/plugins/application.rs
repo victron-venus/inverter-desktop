@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
@@ -223,7 +223,7 @@ impl PackageApplication {
             .0
             .settings_seed
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = seed;
+            .unwrap_or_else(PoisonError::into_inner) = seed;
         let result = async {
             let root = root?;
             let trust = trust?;
@@ -232,7 +232,7 @@ impl PackageApplication {
                 .0
                 .local_build_root
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(parent.to_owned());
+                .unwrap_or_else(PoisonError::into_inner) = Some(parent.to_owned());
             let media_root = parent.join("desktop-plugin-media");
             tokio::fs::create_dir_all(parent)
                 .await
@@ -261,11 +261,7 @@ impl PackageApplication {
             Ok::<_, String>((manager, settings))
         }
         .await;
-        *self
-            .0
-            .store
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = match result {
+        *self.0.store.lock().unwrap_or_else(PoisonError::into_inner) = match result {
             Ok((manager, settings)) => StoreStatus::Ready(manager, settings),
             Err(error) => StoreStatus::Failed(error),
         };
@@ -281,12 +277,7 @@ impl PackageApplication {
     }
 
     fn manager(&self) -> Result<PackageManager, String> {
-        match &*self
-            .0
-            .store
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-        {
+        match &*self.0.store.lock().unwrap_or_else(PoisonError::into_inner) {
             StoreStatus::Ready(manager, _) => Ok(manager.clone()),
             StoreStatus::Opening => Err("Plugin store is still opening".into()),
             StoreStatus::Failed(error) => Err(error.clone()),
@@ -294,12 +285,7 @@ impl PackageApplication {
     }
 
     fn settings_store(&self) -> Result<SettingsStore, String> {
-        match &*self
-            .0
-            .store
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-        {
+        match &*self.0.store.lock().unwrap_or_else(PoisonError::into_inner) {
             StoreStatus::Ready(_, settings) => Ok(settings.clone()),
             StoreStatus::Opening => Err("Plugin store is still opening".into()),
             StoreStatus::Failed(error) => Err(error.clone()),
@@ -324,7 +310,7 @@ impl PackageApplication {
             .0
             .settings_seed
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let Some(seed) = seed else {
             return Ok(current);
@@ -553,11 +539,7 @@ impl PackageApplication {
         loop {
             let ready = self.0.initialized.notified();
             {
-                let store = self
-                    .0
-                    .store
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
+                let store = self.0.store.lock().unwrap_or_else(PoisonError::into_inner);
                 match &*store {
                     StoreStatus::Ready(manager, _) => return Ok(manager.clone()),
                     StoreStatus::Failed(error) => return Err(error.clone()),
@@ -616,7 +598,7 @@ impl PackageApplication {
             .0
             .failures
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         snapshot.ready = true;
         snapshot.groups = groups::project(&details);
         snapshot.plugins = details
@@ -642,7 +624,7 @@ impl PackageApplication {
                 .0
                 .pending
                 .lock()
-                .unwrap_or_else(|error| error.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             if pending.as_ref().is_some_and(|review| {
                 review.package.is_none() && review.created.elapsed() < PREVIEW_TTL
             }) {
@@ -666,7 +648,7 @@ impl PackageApplication {
             .0
             .pending
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .is_some_and(|review| review.matches(token, owner, epoch))
         {
@@ -689,7 +671,7 @@ impl PackageApplication {
             .0
             .pending
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .is_some_and(|review| review.package.is_some())
         {
@@ -710,7 +692,7 @@ impl PackageApplication {
                 .0
                 .pending
                 .lock()
-                .unwrap_or_else(|error| error.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             let review = pending
                 .as_mut()
                 .filter(|review| review.matches(token, owner, epoch) && review.package.is_none())
@@ -742,7 +724,7 @@ impl PackageApplication {
             .0
             .pending
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         if pending.as_ref().is_some_and(|review| {
             review.token == token && review.owner == owner && review.epoch == epoch
         }) {
@@ -755,7 +737,7 @@ impl PackageApplication {
             .0
             .pending
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         if pending.as_ref().is_some_and(|review| review.owner == owner) {
             pending.take();
         }
@@ -766,7 +748,7 @@ impl PackageApplication {
             .0
             .pending
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         if pending
             .as_ref()
             .is_some_and(|review| review.created.elapsed() >= PREVIEW_TTL)
@@ -781,7 +763,7 @@ impl PackageApplication {
                 .0
                 .pending
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .is_some()
     }
 
@@ -789,7 +771,7 @@ impl PackageApplication {
         self.0
             .pending
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .take();
     }
 
@@ -809,7 +791,7 @@ impl PackageApplication {
                 .0
                 .pending
                 .lock()
-                .unwrap_or_else(|error| error.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             if !pending.as_ref().is_some_and(|review| {
                 review.matches(token, owner, epoch) && review.package.is_some()
             }) {
@@ -917,7 +899,7 @@ impl PackageApplication {
                 .0
                 .failures
                 .lock()
-                .unwrap_or_else(|error| error.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             if let Err(error) = result {
                 if failures.len() < MAX_FAILURES || failures.contains_key(id) {
                     failures.insert(id.into(), error.clone());
@@ -955,7 +937,7 @@ impl PackageApplication {
         self.0
             .failures
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .clear();
         // Do not publish a new authorized epoch with the previous declarations.
         if let Some(configuration) = configuration {
