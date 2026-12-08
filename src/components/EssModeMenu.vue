@@ -18,7 +18,7 @@
       <Loader2 v-if="pending" :size="12" class="animate-spin" />
       <ChevronDown v-else :size="12" :class="{ 'ess-mode-chevron-open': open }" />
     </UiButton>
-    <span class="sr-only" role="status" aria-atomic="true">{{ statusMessage }}</span>
+    <output class="sr-only" aria-atomic="true">{{ statusMessage }}</output>
     <Teleport to="body">
       <div v-if="open" ref="panel" class="ess-mode-panel" :style="position">
         <div class="ess-mode-title">ESS mode</div>
