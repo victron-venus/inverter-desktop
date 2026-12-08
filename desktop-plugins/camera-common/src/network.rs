@@ -1,8 +1,8 @@
 use crate::{topic_matches, Broker, Provider, MAX_PAYLOAD_BYTES};
 use inverter_worker_protocol::Output;
 use rumqttc::{
-    AsyncClient, Event, Incoming, MqttOptions, NetworkOptions, Outgoing, QoS, SubscribeFilter,
-    SubscribeReasonCode, TlsConfiguration, Transport,
+    AsyncClient, Event, Incoming, MqttOptions, NetworkOptions, Outgoing, Publish, QoS, SubAck,
+    SubscribeFilter, SubscribeReasonCode, TlsConfiguration, Transport,
 };
 use serde_json::json;
 use std::{
@@ -113,107 +113,176 @@ pub async fn run<P: Provider>(
     let mut backoff = Duration::from_secs(1);
     loop {
         status(output, config.provider, &title, "Connecting", "neutral").await?;
-        let (client, mut eventloop) = AsyncClient::builder(options(&config, transport.clone()))
-            .capacity(4)
-            .build();
-        let mut network = NetworkOptions::new();
-        network.set_connection_timeout(10);
-        eventloop.set_network_options(network);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let mut subscription = None;
-        let mut connected = false;
-        loop {
-            let event = if connected {
-                eventloop.poll().await
-            } else {
-                match tokio::time::timeout_at(deadline, eventloop.poll()).await {
-                    Ok(event) => event,
-                    Err(_) => break,
-                }
-            };
-            match event {
-                Ok(Event::Incoming(Incoming::ConnAck(_))) => {
-                    if client
-                        .subscribe_many(
-                            config
-                                .topics
-                                .iter()
-                                .map(|topic| SubscribeFilter::new(topic.clone(), QoS::AtMostOnce)),
-                        )
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(Event::Outgoing(Outgoing::Subscribe(pkid))) => {
-                    subscription = Some(pkid);
-                }
-                Ok(Event::Incoming(Incoming::SubAck(ack))) => {
-                    if connected
-                        || subscription != Some(ack.pkid)
-                        || ack.return_codes.len() != config.topics.len()
-                        || ack
-                            .return_codes
-                            .iter()
-                            .any(|code| *code != SubscribeReasonCode::Success(QoS::AtMostOnce))
-                    {
-                        break;
-                    }
-                    connected = true;
-                    backoff = Duration::from_secs(1);
-                    status(output, config.provider, &title, "Connected", "success").await?;
-                }
-                Ok(Event::Incoming(Incoming::Publish(message))) if connected => {
-                    let Ok(topic) = std::str::from_utf8(&message.topic) else {
-                        continue;
-                    };
-                    if !config
-                        .topics
-                        .iter()
-                        .any(|filter| topic_matches(filter, topic))
-                    {
-                        continue;
-                    }
-                    let unix_seconds = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let now = Instant::now();
-                    for frame in
-                        provider.frames(topic, &message.payload, message.retain, now, unix_seconds)
-                    {
-                        // Independent host notification/media budgets permit both outputs for
-                        // an admitted event. Pipe pressure never blocks MQTT polling.
-                        let budget = if frame["type"] == "notification" {
-                            &mut notification_budget
-                        } else {
-                            &mut media_budget
-                        };
-                        if budget.take(now) {
-                            if matches!(frame["type"].as_str(), Some("live_view" | "mqtt_live")) {
-                                // A camera preview must not become fresh again
-                                // after waiting behind a blocked host pipe.
-                                let _ =
-                                    output.try_send_before(frame, now + Duration::from_secs(3))?;
-                            } else {
-                                let _ = output.try_send(frame)?;
-                            }
-                        }
-                    }
-                }
-                Err(_) => break,
-                _ => {}
-            }
-        }
-        // Dropping the event loop closes the old transport and discards queued
-        // packets. Each retry opens a clean session and subscribes again.
-        drop(client);
-        drop(eventloop);
+        let connected = session(
+            &config,
+            &mut provider,
+            output,
+            &title,
+            transport.clone(),
+            &mut media_budget,
+            &mut notification_budget,
+        )
+        .await?;
         status(output, config.provider, &title, "Disconnected", "warning").await?;
+        if connected {
+            backoff = Duration::from_secs(1);
+        }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(30));
     }
+}
+
+async fn subscribe(client: &AsyncClient, config: &Broker) -> bool {
+    client
+        .subscribe_many(
+            config
+                .topics
+                .iter()
+                .map(|topic| SubscribeFilter::new(topic.clone(), QoS::AtMostOnce)),
+        )
+        .await
+        .is_ok()
+}
+
+fn sub_ack_accepted(
+    connected: bool,
+    subscription: Option<u16>,
+    ack: &SubAck,
+    topics: usize,
+) -> bool {
+    !connected
+        && subscription == Some(ack.pkid)
+        && ack.return_codes.len() == topics
+        && ack
+            .return_codes
+            .iter()
+            .all(|code| *code == SubscribeReasonCode::Success(QoS::AtMostOnce))
+}
+
+fn budget_for<'a>(
+    frame: &serde_json::Value,
+    media_budget: &'a mut NotificationBudget,
+    notification_budget: &'a mut NotificationBudget,
+) -> &'a mut NotificationBudget {
+    if frame["type"] == "notification" {
+        notification_budget
+    } else {
+        media_budget
+    }
+}
+
+async fn forward_frame(
+    output: &Output,
+    budget: &mut NotificationBudget,
+    frame: serde_json::Value,
+    now: Instant,
+) -> Result<(), &'static str> {
+    if !budget.take(now) {
+        return Ok(());
+    }
+    if matches!(frame["type"].as_str(), Some("live_view" | "mqtt_live")) {
+        // A camera preview must not become fresh again
+        // after waiting behind a blocked host pipe.
+        let _ = output.try_send_before(frame, now + Duration::from_secs(3))?;
+        return Ok(());
+    }
+    let _ = output.try_send(frame)?;
+    Ok(())
+}
+
+async fn forward_publish<P: Provider>(
+    config: &Broker,
+    provider: &mut P,
+    output: &Output,
+    message: &Publish,
+    media_budget: &mut NotificationBudget,
+    notification_budget: &mut NotificationBudget,
+) -> Result<(), &'static str> {
+    let Ok(topic) = std::str::from_utf8(&message.topic) else {
+        return Ok(());
+    };
+    if !config
+        .topics
+        .iter()
+        .any(|filter| topic_matches(filter, topic))
+    {
+        return Ok(());
+    }
+    let unix_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let now = Instant::now();
+    for frame in provider.frames(topic, &message.payload, message.retain, now, unix_seconds) {
+        // Independent host notification/media budgets permit both outputs for
+        // an admitted event. Pipe pressure never blocks MQTT polling.
+        let budget = budget_for(&frame, media_budget, notification_budget);
+        forward_frame(output, budget, frame, now).await?;
+    }
+    Ok(())
+}
+
+async fn session<P: Provider>(
+    config: &Broker,
+    provider: &mut P,
+    output: &Output,
+    title: &str,
+    transport: Transport,
+    media_budget: &mut NotificationBudget,
+    notification_budget: &mut NotificationBudget,
+) -> Result<bool, &'static str> {
+    let (client, mut eventloop) = AsyncClient::builder(options(config, transport))
+        .capacity(4)
+        .build();
+    let mut network = NetworkOptions::new();
+    network.set_connection_timeout(10);
+    eventloop.set_network_options(network);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut subscription = None;
+    let mut connected = false;
+    loop {
+        let event = if connected {
+            eventloop.poll().await
+        } else {
+            match tokio::time::timeout_at(deadline, eventloop.poll()).await {
+                Ok(event) => event,
+                Err(_) => break,
+            }
+        };
+        match event {
+            Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                if !subscribe(&client, config).await {
+                    break;
+                }
+            }
+            Ok(Event::Outgoing(Outgoing::Subscribe(pkid))) => subscription = Some(pkid),
+            Ok(Event::Incoming(Incoming::SubAck(ack))) => {
+                if !sub_ack_accepted(connected, subscription, &ack, config.topics.len()) {
+                    break;
+                }
+                connected = true;
+                status(output, config.provider, title, "Connected", "success").await?;
+            }
+            Ok(Event::Incoming(Incoming::Publish(message))) if connected => {
+                forward_publish(
+                    config,
+                    provider,
+                    output,
+                    &message,
+                    media_budget,
+                    notification_budget,
+                )
+                .await?;
+            }
+            Err(_) => break,
+            _ => {}
+        }
+    }
+    // Dropping the event loop closes the old transport and discards queued
+    // packets. Each retry opens a clean session and subscribes again.
+    drop(client);
+    drop(eventloop);
+    Ok(connected)
 }
 
 #[cfg(test)]
