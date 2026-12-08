@@ -6,7 +6,7 @@ use rumqttc::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 mod cerbo;
@@ -87,8 +87,8 @@ pub fn test_mqtt_connection(
     // MQTT CONNECT / CONNACK on a helper thread so a stuck broker cannot block
     // the caller beyond `overall_timeout`.
     let host_owned = host.to_string();
-    let user_owned = username.map(|s| s.to_string());
-    let pass_owned = password.map(|s| s.to_string());
+    let user_owned = username.map(str::to_string);
+    let pass_owned = password.map(str::to_string);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = probe_mqtt_connack(
@@ -1457,7 +1457,10 @@ impl MqttClient {
     }
 
     pub fn get_state(&self) -> InverterState {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// IPC hydration must identify the actual native producer, including the
@@ -2465,19 +2468,19 @@ impl MqttClient {
             "battery" => devices
                 .batteries
                 .get(&inst)
-                .and_then(|e| e.data.display_name().map(|s| s.to_string())),
+                .and_then(|e| e.data.display_name().map(str::to_string)),
             "solarcharger" => devices
                 .chargers
                 .get(&inst)
-                .and_then(|e| e.data.display_name().map(|s| s.to_string())),
+                .and_then(|e| e.data.display_name().map(str::to_string)),
             "pvinverter" => devices
                 .pv_inverters
                 .get(&inst)
-                .and_then(|e| e.data.display_name().map(|s| s.to_string())),
+                .and_then(|e| e.data.display_name().map(str::to_string)),
             "acload" => devices
                 .acloads
                 .get(&inst)
-                .and_then(|e| e.data.display_name().map(|s| s.to_string())),
+                .and_then(|e| e.data.display_name().map(str::to_string)),
             "vebus" => Some(format!("VE.Bus {inst}")),
             other => Some(format!("{other} {inst}")),
         }
@@ -2502,7 +2505,7 @@ impl MqttClient {
         alarms: &Arc<Mutex<HashMap<String, u8>>>,
     ) -> Option<(u8, bool)> {
         let (value, occurrence_ended) = Self::raw_alarm_observation(payload, retained);
-        let mut map = alarms.lock().unwrap_or_else(|error| error.into_inner());
+        let mut map = alarms.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = map.entry(topic.to_string()).or_insert(0);
         let previous = *entry;
         *entry = value;
@@ -2591,7 +2594,7 @@ impl MqttClient {
         // present in the incoming payload. Prevents transient `None` values
         // from wiping valid data during partial MQTT messages.
         let mut new_state = {
-            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.clone()
         };
 

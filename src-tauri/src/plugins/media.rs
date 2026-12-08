@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -179,7 +179,7 @@ impl MediaService {
                 .0
                 .state
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .root
                 .is_some()
         {
@@ -195,7 +195,7 @@ impl MediaService {
         if self.0.closing.load(Ordering::Acquire) {
             return Err("Plugin media is closed".into());
         }
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.root = Some(root);
         state.transfer = Some(transfer);
         Ok(())
@@ -230,7 +230,7 @@ impl MediaService {
         {
             return Ok(());
         }
-        let mut tasks = self.0.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tasks = self.0.tasks.lock().unwrap_or_else(PoisonError::into_inner);
         if self.0.closing.load(Ordering::Acquire) || self.0.cleanup_failed.load(Ordering::Acquire) {
             return Err(MediaError::Unavailable);
         }
@@ -244,7 +244,7 @@ impl MediaService {
         let admitted = request
             .lease
             .commit_if_active(|| {
-                let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if state.root.is_none() {
                     return Err(MediaError::Unavailable);
                 }
@@ -318,7 +318,7 @@ impl MediaService {
             .0
             .state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .items
             .is_empty()
     }
@@ -334,7 +334,7 @@ impl MediaService {
         let lease = self.window_lease(id, label)?;
         lease
             .commit_if_active(|| {
-                let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                let state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
                 let item = state.items.get(id)?;
                 (item.label == label && item.phase == Phase::Ready && !*item.retired.borrow())
                     .then(|| item.live_url.clone())
@@ -357,7 +357,7 @@ impl MediaService {
         };
         lease
             .commit_if_active(|| {
-                let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
                 let Some(item) = state.items.get_mut(id) else {
                     return false;
                 };
@@ -374,7 +374,7 @@ impl MediaService {
         if self.0.closing.load(Ordering::Acquire) {
             return None;
         }
-        let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         let item = state.items.get(id)?;
         (item.label == label && item.phase == Phase::Ready && !*item.retired.borrow())
             .then(|| item.lease.clone())
@@ -385,7 +385,7 @@ impl MediaService {
             .0
             .state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .items
             .get(id)
         {
@@ -396,7 +396,7 @@ impl MediaService {
 
     /// Also acknowledge a Close event when the native window is already absent.
     pub(crate) fn window_destroyed(&self, label: &str) {
-        let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         for item in state.items.values().filter(|item| item.label == label) {
             item.retired.send_replace(true);
         }
@@ -406,7 +406,7 @@ impl MediaService {
     /// Native failure is not proof of absence. Keep the file, slot and task so
     /// a later shutdown can retry closing the same exact window.
     pub(crate) fn window_cleanup_failed(&self, label: &str) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut failed = false;
         for item in state.items.values_mut().filter(|item| item.label == label) {
             if !*item.retired.borrow() {
@@ -444,7 +444,7 @@ impl MediaService {
             }
             let reserved = lease
                 .commit_if_active(|| {
-                    let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
                     let transfers = state
                         .items
                         .values()
@@ -507,7 +507,7 @@ impl MediaService {
             return;
         }
         let (root, transfer) = {
-            let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
             (
                 state.root.clone().expect("initialized media root"),
                 state.transfer.clone().expect("initialized media client"),
@@ -541,7 +541,7 @@ impl MediaService {
         }
         let committed = lease
             .commit_if_active(|| {
-                let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
                 let item = state.items.get_mut(&id)?;
                 if *item.retired.borrow() || self.0.closing.load(Ordering::Acquire) {
                     return None;
@@ -599,7 +599,7 @@ impl MediaService {
             return;
         }
         let label = {
-            let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
             state
                 .items
                 .get(&id)
@@ -652,7 +652,7 @@ impl MediaService {
                     .0
                     .state
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .items
                     .get_mut(&id)
                 {
@@ -680,7 +680,7 @@ impl MediaService {
 
     async fn remove_item(&self, id: &str) {
         let file = {
-            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.items.get_mut(id).and_then(|item| {
                 item.retired.send_replace(true);
                 item.file.take()
@@ -702,7 +702,7 @@ impl MediaService {
         self.0
             .state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .items
             .remove(id);
         self.0.changed.notify_waiters();
@@ -718,7 +718,7 @@ impl MediaService {
         let lease = self.window_lease(id, label).ok_or(MediaError::NotFound)?;
         let (file, size, kind) = lease
             .commit_if_active(|| {
-                let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                let state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
                 let item = state.items.get(id)?;
                 if item.label != label || item.phase != Phase::Ready || *item.retired.borrow() {
                     return None;
@@ -795,7 +795,7 @@ impl MediaService {
         self.0.closing.store(true, Ordering::Release);
         self.0.shutdown.send_replace(true);
         let retry = {
-            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
             state
                 .items
                 .values_mut()
@@ -812,7 +812,8 @@ impl MediaService {
             let _ = self.0.events.send(MediaEvent::Close { window_label }).await;
         }
         // Admission and task publication hold this same short mutex.
-        let tasks = std::mem::take(&mut *self.0.tasks.lock().unwrap_or_else(|e| e.into_inner()));
+        let tasks =
+            std::mem::take(&mut *self.0.tasks.lock().unwrap_or_else(PoisonError::into_inner));
         let mut draining = TaskDrain {
             service: self.clone(),
             pending: tasks.into(),
@@ -859,7 +860,7 @@ impl Drop for TaskDrain {
             .0
             .tasks
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         tasks.extend(self.current.take());
         tasks.extend(self.pending.drain(..));
     }
