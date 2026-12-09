@@ -141,9 +141,9 @@
       <UiButton v-if="hasChoices" :disabled="busy || choicesLoading" @click="loadChoices">{{
         $t('plugins.manager.refreshChoices')
       }}</UiButton>
-      <span role="status" aria-atomic="true" :class="{ 'sr-only': !choicesError }">{{
+      <output aria-atomic="true" :class="{ 'sr-only': !choicesError }">{{
         hasChoices && choicesError ? $t('plugins.manager.choicesUnavailable') : ''
-      }}</span>
+      }}</output>
     </div>
     <div class="flex flex-wrap gap-2">
       <UiButton

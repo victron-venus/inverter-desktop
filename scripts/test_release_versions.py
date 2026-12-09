@@ -217,8 +217,9 @@ class ReleaseVersionTests(unittest.TestCase):
                 plistlib.dumps({"CFBundleExecutable": "App"}),
             )
         verifier = script("verify-native-release")
+        release_plan = self.plan()
         with self.assertRaisesRegex(ValueError, "sealed source app"):
-            verifier.verify_apple(archive, self.plan())
+            verifier.verify_apple(archive, release_plan)
 
     def test_native_cli_rejects_escape_and_symlink_before_inspection(self):
         """Constrain caller-selected packages to regular paths in this checkout."""
