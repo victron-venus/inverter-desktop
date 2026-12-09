@@ -1,5 +1,11 @@
-use super::*;
+use super::{
+    configured_application, fs, grouped_declaration, install_group_fixture, settings_test_key, Arc,
+    BTreeMap, DesktopPluginConfig, Duration, Mutex, PackageApplication, PluginHost, SettingsStore,
+    Value, WorkerState,
+};
+use crate::plugins::application::PluginDesiredChange;
 use crate::plugins::settings_store::SettingsData;
+use tokio::sync::Notify;
 
 fn persist_config(
     saved: Arc<Mutex<crate::FullConfig>>,

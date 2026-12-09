@@ -1455,42 +1455,36 @@ fn create_private_directory(path: &Path) -> Result<(), String> {
     sync_directory(path.parent().ok_or("invalid directory parent")?)
 }
 
-fn open_store(root: &Path) -> Result<(PathBuf, File), String> {
-    if !root.is_absolute() || root.parent().is_none() {
-        return Err("package store needs a dedicated absolute directory".into());
-    }
-    if !root.try_exists().map_err(io_error)? {
-        create_private_directory(root)?;
-    }
-    check_directory(root, true)?;
-    let root = fs::canonicalize(root).map_err(io_error)?;
-    let marker = root.join(STORE_SENTINEL);
-    if !marker.try_exists().map_err(io_error)? {
-        // An empty root or its single empty lock file is the only pre-marker
-        // initialization state. Never reinterpret unrelated data as our store.
-        for entry in fs::read_dir(&root).map_err(io_error)? {
-            let entry = entry.map_err(io_error)?;
-            if entry.file_name() != "store.lock" || !read_regular_file(&entry.path(), 0)?.is_empty()
-            {
-                return Err(
-                    "refusing to adopt a nonempty unowned directory as a package store".into(),
-                );
-            }
+fn ensure_unowned_root(root: &Path) -> Result<(), String> {
+    // An empty root or its single empty lock file is the only pre-marker
+    // initialization state. Never reinterpret unrelated data as our store.
+    for entry in fs::read_dir(root).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        if entry.file_name() != "store.lock" || !read_regular_file(&entry.path(), 0)?.is_empty() {
+            return Err("refusing to adopt a nonempty unowned directory as a package store".into());
         }
     }
-    let lock_path = root.join("store.lock");
-    if let Ok(metadata) = fs::symlink_metadata(&lock_path) {
-        if !metadata.is_file() || is_link(&metadata) {
-            return Err("invalid package store lock file".into());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() != 1 {
-                return Err("linked package store lock file".into());
-            }
+    Ok(())
+}
+
+fn check_lock_metadata(lock_path: &Path) -> Result<(), String> {
+    let Ok(metadata) = fs::symlink_metadata(lock_path) else {
+        return Ok(());
+    };
+    if !metadata.is_file() || is_link(&metadata) {
+        return Err("invalid package store lock file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err("linked package store lock file".into());
         }
     }
+    Ok(())
+}
+
+fn lease_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -1505,8 +1499,10 @@ fn open_store(root: &Path) -> Result<(PathBuf, File), String> {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x00200000);
     }
-    let lease = options.open(&lock_path).map_err(io_error)?;
-    let opened = lease.metadata().map_err(io_error)?;
+    options
+}
+
+fn check_opened_lease(opened: &fs::Metadata) -> Result<(), String> {
     if !opened.is_file() {
         return Err("invalid opened store lease".into());
     }
@@ -1524,39 +1520,73 @@ fn open_store(root: &Path) -> Result<(PathBuf, File), String> {
             return Err("reparse point in opened store lease".into());
         }
     }
+    Ok(())
+}
+
+fn acquire_lease(lock_path: &Path) -> Result<File, String> {
+    check_lock_metadata(lock_path)?;
+    let lease = lease_options().open(lock_path).map_err(io_error)?;
+    let opened = lease.metadata().map_err(io_error)?;
+    check_opened_lease(&opened)?;
     lease
         .try_lock()
         .map_err(|_| "package store is already open by another manager or process")?;
-    if marker.try_exists().map_err(io_error)? {
-        check_directory(&marker, true)?;
-        if fs::read_dir(&marker).map_err(io_error)?.next().is_some() {
-            return Err("invalid package store ownership sentinel".into());
+    Ok(lease)
+}
+
+fn check_ownership_marker(marker: &Path) -> Result<(), String> {
+    check_directory(marker, true)?;
+    if fs::read_dir(marker).map_err(io_error)?.next().is_some() {
+        return Err("invalid package store ownership sentinel".into());
+    }
+    Ok(())
+}
+
+fn initialize_store(root: &Path) -> Result<(), String> {
+    // Resume interrupted initial creation only while no package data exists.
+    // A missing inventory beside existing content is corruption, never an
+    // invitation to erase packages or infer an active version.
+    for name in ["content", "staging"] {
+        let directory = root.join(name);
+        if directory.try_exists().map_err(io_error)? {
+            check_directory(&directory, true)?;
+            if fs::read_dir(&directory).map_err(io_error)?.next().is_some() {
+                return Err("missing inventory beside nonempty package data".into());
+            }
+        } else {
+            create_private_directory(&directory)?;
         }
+    }
+    atomic_state(
+        root,
+        &serde_json::to_vec(&StoreState::default())
+            .map_err(|_| "cannot initialize package inventory")?,
+    )
+}
+
+fn open_store(root: &Path) -> Result<(PathBuf, File), String> {
+    if !root.is_absolute() || root.parent().is_none() {
+        return Err("package store needs a dedicated absolute directory".into());
+    }
+    if !root.try_exists().map_err(io_error)? {
+        create_private_directory(root)?;
+    }
+    check_directory(root, true)?;
+    let root = fs::canonicalize(root).map_err(io_error)?;
+    let marker = root.join(STORE_SENTINEL);
+    if !marker.try_exists().map_err(io_error)? {
+        ensure_unowned_root(&root)?;
+    }
+    let lease = acquire_lease(&root.join("store.lock"))?;
+    if marker.try_exists().map_err(io_error)? {
+        check_ownership_marker(&marker)?;
     } else {
         // Directory creation is atomic: interruption cannot publish a partial
         // ownership string that permanently strands an otherwise empty store.
         create_private_directory(&marker)?;
     }
     if !root.join("state.json").try_exists().map_err(io_error)? {
-        // Resume interrupted initial creation only while no package data exists.
-        // A missing inventory beside existing content is corruption, never an
-        // invitation to erase packages or infer an active version.
-        for name in ["content", "staging"] {
-            let directory = root.join(name);
-            if directory.try_exists().map_err(io_error)? {
-                check_directory(&directory, true)?;
-                if fs::read_dir(&directory).map_err(io_error)?.next().is_some() {
-                    return Err("missing inventory beside nonempty package data".into());
-                }
-            } else {
-                create_private_directory(&directory)?;
-            }
-        }
-        atomic_state(
-            &root,
-            &serde_json::to_vec(&StoreState::default())
-                .map_err(|_| "cannot initialize package inventory")?,
-        )?;
+        initialize_store(&root)?;
     }
     Ok((root, lease))
 }
