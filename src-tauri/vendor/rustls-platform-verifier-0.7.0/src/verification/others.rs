@@ -106,9 +106,8 @@ impl Verifier {
                 return Err(rustls::Error::General(
                     "No CA certificates were loaded from the system".to_owned(),
                 ));
-            } else {
-                log::debug!("Loaded {added} CA root certificates from the system");
             }
+            log::debug!("Loaded {added} CA root certificates from the system");
         }
 
         #[cfg(target_arch = "wasm32")]
