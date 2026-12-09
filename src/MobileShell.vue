@@ -39,18 +39,18 @@ function closeSettings() {
   }
 }
 
+async function register(event: string, callback: () => void) {
+  const unlisten = await listen(event, callback)
+  if (disposed) unlisten()
+  else unlisteners.push(unlisten)
+}
+
 onMounted(async () => {
   globalThis.addEventListener('popstate', syncPage)
   globalThis.addEventListener('hashchange', syncPage)
   try {
-    for (const [event, callback] of [
-      ['mobile-open-settings', openSettings],
-      ['mobile-close-settings', closeSettings],
-    ] as const) {
-      const unlisten = await listen(event, callback)
-      if (disposed) unlisten()
-      else unlisteners.push(unlisten)
-    }
+    await register('mobile-open-settings', openSettings)
+    await register('mobile-close-settings', closeSettings)
   } catch (error) {
     logger.error('Could not initialize mobile navigation:', error)
   }

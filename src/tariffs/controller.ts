@@ -47,7 +47,7 @@ export async function saveControllerTariff(
       if (status.error) throw new Error(status.error)
       return
     }
-    await new Promise((resolve) => setTimeout(resolve, 200))
+    await new Promise((resolve) => setTimeout(resolve, 200)) // NOSONAR - the poll interval must follow each completed read
   }
   throw new Error(
     'The controller has not confirmed the tariff. Reload its current tariff before trying again.'
