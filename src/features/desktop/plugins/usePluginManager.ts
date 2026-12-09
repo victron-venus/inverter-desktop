@@ -152,7 +152,7 @@ export function createPluginManager(fallbackError: () => string) {
     try {
       while (refreshRequested && active && authorized.value) {
         refreshRequested = false
-        await readSnapshot(generation)
+        await readSnapshot(generation) // NOSONAR - sequential drain applies each snapshot and coalesces newer events
       }
     } finally {
       // Clear before settling the promise so a later event cannot be stranded
