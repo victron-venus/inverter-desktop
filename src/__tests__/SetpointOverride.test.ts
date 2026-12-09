@@ -58,22 +58,22 @@ const dialog = () => document.querySelector('dialog')!
 describe('Setpoint Override transport status', () => {
   it('keeps one live status node across available and unavailable updates', async () => {
     const rendering = render()
-    const node = wrapper!.get('[role="status"]').element
+    const node = wrapper!.get('output[aria-atomic="true"]').element
     await rendering
-    expect(wrapper!.get('[role="status"]').element).toBe(node)
+    expect(wrapper!.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent?.trim()).toBe('')
     expect(node.getAttribute('aria-atomic')).toBe('true')
     onStatus({ payload: scoped(null) })
     await flushPromises()
-    expect(wrapper!.get('[role="status"]').element).toBe(node)
+    expect(wrapper!.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent?.trim()).toBe('Status unknown')
     onStatus({ payload: scoped(active) })
     await flushPromises()
-    expect(wrapper!.get('[role="status"]').element).toBe(node)
+    expect(wrapper!.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent?.trim()).toBe('')
     onConnection({ payload: { connected: false, notification_session: boundary.session } })
     await flushPromises()
-    expect(wrapper!.get('[role="status"]').element).toBe(node)
+    expect(wrapper!.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent?.trim()).toBe('Status unknown')
   })
   it('keeps failed initial status unknown and disallows submission', async () => {

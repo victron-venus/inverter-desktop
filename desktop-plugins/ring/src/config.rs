@@ -108,6 +108,8 @@ mod tests {
     }
     #[test]
     fn invalid_settings_fail_before_startup_without_echoing_secrets() {
+        // Test-only sentinel standing in for operator input; no real credential is stored here.
+        const SENTINEL: &str = "private-secret";
         for (field, bad) in [
             ("mqtt_host", json!("http://host")),
             ("mqtt_host", json!("x".repeat(254))),
@@ -123,7 +125,7 @@ mod tests {
                 .is_none_or(|c| c.validate().is_err()));
         }
         for secret in [
-            json!({"mqtt_password":"private-secret"}),
+            json!({"mqtt_password": SENTINEL}),
             json!({"mqtt_username":"u","mqtt_password":"x".repeat(1025)}),
             json!({"mqtt_username":"u\n"}),
         ] {
@@ -131,7 +133,7 @@ mod tests {
             value["secrets"] = secret;
             let c: Configuration = serde_json::from_value(value).unwrap();
             let error = c.validate().unwrap_err();
-            assert!(!error.contains("private-secret"));
+            assert!(!error.contains(SENTINEL));
         }
         for host in ["127.0.0.1", "::1", "camera.example", "broker-1"] {
             let mut value = valid();

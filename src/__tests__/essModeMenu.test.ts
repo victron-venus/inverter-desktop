@@ -37,27 +37,27 @@ afterEach(() => {
 describe('ESS menu', () => {
   it('keeps one live status node across menu, pending and availability transitions', async () => {
     const opening = open()
-    const node = wrapper.get('[role="status"]').element
+    const node = wrapper.get('output[aria-atomic="true"]').element
     await opening
-    expect(wrapper.get('[role="status"]').element).toBe(node)
+    expect(wrapper.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent).toBe('')
     expect(node.getAttribute('aria-atomic')).toBe('true')
     menuItems()[0].click()
     await flushPromises()
-    expect(wrapper.get('[role="status"]').element).toBe(node)
+    expect(wrapper.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent).toBe('Waiting for the controller…')
     const requestId = send.mock.calls[0][1].request_id
     await wrapper.setProps({ mode: { ...status, request_id: requestId } })
     expect(node.textContent).toBe('')
     await wrapper.setProps({ fresh: false })
-    expect(wrapper.get('[role="status"]').element).toBe(node)
+    expect(wrapper.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent).toBe('Waiting for fresh ESS status.')
     document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }))
     await flushPromises()
-    expect(wrapper.get('[role="status"]').element).toBe(node)
+    expect(wrapper.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent).toBe('')
     await wrapper.get('button').trigger('click')
-    expect(wrapper.get('[role="status"]').element).toBe(node)
+    expect(wrapper.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent).toBe('Waiting for fresh ESS status.')
   })
   it('opens six choices with External selected without dispatching', async () => {
@@ -114,7 +114,7 @@ describe('ESS menu', () => {
     await open(overrides)
     menuItems()[0].click()
     expect(send).not.toHaveBeenCalled()
-    expect(document.querySelector('[role="status"]')).not.toBeNull()
+    expect(document.querySelector('output[aria-atomic="true"]')).not.toBeNull()
   })
   it('updates stale or DRY state while open before a selection', async () => {
     await open()

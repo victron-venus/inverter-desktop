@@ -19,7 +19,7 @@ export const featureConfigSections: Array<{
 export const featureSetupAvailable = false
 export const isMobileApp = true
 export { featureDefaultConfig } from './defaults.mobile'
-export async function subscribeFeatureConfig(_config: AppConfig, _current: () => boolean) {
+export function subscribeFeatureConfig(_config: AppConfig, _current: () => boolean) {
   return () => {}
 }
 export function prepareFeatureConfig(_config: AppConfig) {

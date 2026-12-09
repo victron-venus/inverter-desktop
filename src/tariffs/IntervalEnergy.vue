@@ -49,7 +49,7 @@ start,end,import_kwh
       </p>
     </details>
     <p v-if="error" role="alert">{{ error }}</p>
-    <p role="status" aria-atomic="true" :class="{ 'sr-only': !message }">{{ message }}</p>
+    <output class="block" aria-atomic="true" :class="{ 'sr-only': !message }">{{ message }}</output>
     <template v-if="history">
       <div class="range">
         <label>First local date<input v-model="range.start" type="date" /></label>

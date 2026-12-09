@@ -24,21 +24,19 @@ let timer: ReturnType<typeof setInterval> | undefined
 
 async function ensureListener() {
   if (unlisten) return
-  if (!listenerPromise) {
-    listenerPromise = listen('auth-state-changed', () => {
-      // Revoke the rendered slot immediately while checking the new policy/session.
-      unlocked.value = false
-      ready.value = false
-      void refresh()
+  listenerPromise ??= listen('auth-state-changed', () => {
+    // Revoke the rendered slot immediately while checking the new policy/session.
+    unlocked.value = false
+    ready.value = false
+    void refresh()
+  })
+    .then((stop) => {
+      if (alive) unlisten = stop
+      else stop()
     })
-      .then((stop) => {
-        if (alive) unlisten = stop
-        else stop()
-      })
-      .finally(() => {
-        listenerPromise = undefined
-      })
-  }
+    .finally(() => {
+      listenerPromise = undefined
+    })
   await listenerPromise
 }
 

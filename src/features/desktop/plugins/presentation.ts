@@ -16,7 +16,7 @@ import {
   ShieldQuestion,
 } from '@lucide/vue'
 import { dashboardControlSource } from '../../../composables/useDashboardControls'
-import type { DashboardControlView } from '../../../dashboardControlView'
+import type { DashboardControlView, LockState } from '../../../dashboardControlView'
 import type { DashboardControl } from '../../../inverterControl'
 import type {
   ActionContribution,
@@ -27,6 +27,8 @@ import type {
   PresentationIcon,
 } from './types'
 import { createPluginDashboard } from './usePluginDashboard'
+
+type ControlPresentation = Extract<PluginPresentation, { kind: 'control' }>
 
 const icons = {
   home: Home,
@@ -72,6 +74,13 @@ export function contributionText(item?: DashboardContribution): string {
   return ''
 }
 
+function lockIcon(lockState: LockState | undefined, icon: PresentationIcon | null | undefined) {
+  if (!lockState) return presentationIcon(icon)
+  if (lockState === 'locked') return LockKeyhole
+  if (lockState === 'unlocked') return LockKeyholeOpen
+  return ShieldQuestion
+}
+
 export function createPluginPresentation() {
   const dashboard = createPluginDashboard()
   const entries = computed(() =>
@@ -110,23 +119,69 @@ export function createPluginPresentation() {
     const action = actionContribution(plugin, id)
     if (action) void dashboard.runAction(plugin.plugin_id, plugin.instance_id, action)
   }
-  function pending(plugin: PluginSnapshot, id: string) {
+  function actionState(plugin: PluginSnapshot, id: string, marks: ReadonlySet<string>) {
     const action = actionContribution(plugin, id)
-    return (
-      !!action &&
-      dashboard.pendingActions.value.has(
-        dashboard.actionKey(plugin.plugin_id, plugin.instance_id, action)
-      )
-    )
+    return !!action && marks.has(dashboard.actionKey(plugin.plugin_id, plugin.instance_id, action))
+  }
+  function pending(plugin: PluginSnapshot, id: string) {
+    return actionState(plugin, id, dashboard.pendingActions.value)
   }
   function failed(plugin: PluginSnapshot, id: string) {
-    const action = actionContribution(plugin, id)
-    return (
-      !!action &&
-      dashboard.failedActions.value.has(
-        dashboard.actionKey(plugin.plugin_id, plugin.instance_id, action)
-      )
-    )
+    return actionState(plugin, id, dashboard.failedActions.value)
+  }
+  function actionMark(
+    lockKey: string | undefined,
+    plugin: PluginSnapshot,
+    actionId: string | undefined,
+    marks: ReadonlySet<string>
+  ) {
+    if (lockKey) return marks.has(lockKey)
+    return actionId ? actionState(plugin, actionId, marks) : false
+  }
+  function controlAccess(plugin: PluginSnapshot, item: ControlPresentation) {
+    const canAct = dashboard.canAct(plugin)
+    let lockState: LockState | undefined
+    if (item.lock_state) {
+      lockState = canAct ? item.lock_state : 'unavailable'
+    }
+    const lockKey =
+      item.lock_state && item.state_id
+        ? dashboard.lockActionKey(plugin.plugin_id, plugin.instance_id, item.state_id)
+        : undefined
+    const stableLock = !lockState || lockState === 'locked' || lockState === 'unlocked'
+    return { canAct, lockState, lockKey, stableLock }
+  }
+  function pluginControl(plugin: PluginSnapshot, item: ControlPresentation) {
+    const { canAct, lockState, lockKey, stableLock } = controlAccess(plugin, item)
+    const action = actionContribution(plugin, item.action)
+    const available = canAct && !!action && stableLock
+    return {
+      order: item.order,
+      control: {
+        id: `${plugin.plugin_id}:${item.id}`,
+        label: item.title,
+        entity: '',
+        state: canAct ? item.state : 'unavailable',
+        disabled: !available,
+        lockState,
+        pending: actionMark(
+          lockKey,
+          plugin,
+          item.action ?? undefined,
+          dashboard.pendingActions.value
+        ),
+        failed: actionMark(
+          lockKey,
+          plugin,
+          item.action ?? undefined,
+          dashboard.failedActions.value
+        ),
+        icon: lockIcon(lockState, item.icon),
+        activate: () => {
+          if (available && item.action) runAction(plugin, item.action)
+        },
+      },
+    }
   }
   function mergeControls(
     surface: 'header' | 'home',
@@ -150,49 +205,7 @@ export function createPluginPresentation() {
     )
     for (const { plugin, item } of entries.value) {
       if (item.kind !== 'control' || item.surface !== surface) continue
-      const action = actionContribution(plugin, item.action)
-      const lockState = item.lock_state
-        ? dashboard.canAct(plugin)
-          ? item.lock_state
-          : 'unavailable'
-        : undefined
-      const lockKey =
-        item.lock_state && item.state_id
-          ? dashboard.lockActionKey(plugin.plugin_id, plugin.instance_id, item.state_id)
-          : undefined
-      const stableLock = !lockState || lockState === 'locked' || lockState === 'unlocked'
-      const available = dashboard.canAct(plugin) && !!action && stableLock
-      controls.push({
-        order: item.order,
-        control: {
-          id: `${plugin.plugin_id}:${item.id}`,
-          label: item.title,
-          entity: '',
-          state: dashboard.canAct(plugin) ? item.state : 'unavailable',
-          disabled: !available,
-          lockState,
-          pending: lockKey
-            ? dashboard.pendingActions.value.has(lockKey)
-            : item.action
-              ? pending(plugin, item.action)
-              : false,
-          failed: lockKey
-            ? dashboard.failedActions.value.has(lockKey)
-            : item.action
-              ? failed(plugin, item.action)
-              : false,
-          icon: lockState
-            ? lockState === 'locked'
-              ? LockKeyhole
-              : lockState === 'unlocked'
-                ? LockKeyholeOpen
-                : ShieldQuestion
-            : presentationIcon(item.icon),
-          activate: () => {
-            if (available && item.action) runAction(plugin, item.action)
-          },
-        },
-      })
+      controls.push(pluginControl(plugin, item))
     }
     controls.sort((left, right) => left.order - right.order)
     return controls.map(({ control }) => control)

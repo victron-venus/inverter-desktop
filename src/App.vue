@@ -436,7 +436,8 @@ onMounted(async () => {
   const startupRevision = configRevision
   await ensureNotificationPermission()
   if (disposed) return
-  notify('Inverter Desktop', 'App started')
+  // Startup notice is best effort; notify() already reports failures internally.
+  void notify('Inverter Desktop', 'App started')
 
   // Load configuration first to check auth status
   let cfg = appConfig.value
