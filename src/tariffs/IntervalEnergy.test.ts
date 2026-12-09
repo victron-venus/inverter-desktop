@@ -33,21 +33,21 @@ async function upload(wrapper: ReturnType<typeof mount>, text: string) {
 it('keeps one live status node across import, rejection, removal and scope changes', async () => {
   const wrapper = mount(IntervalEnergy, { props: { plan: tariff, tariffScope: 'site' } })
   try {
-    const node = wrapper.get('[role="status"]').element
+    const node = wrapper.get('output[aria-atomic="true"]').element
     expect(node.textContent).toBe('')
     expect(node.getAttribute('aria-atomic')).toBe('true')
     await upload(wrapper, csv)
-    expect(wrapper.get('[role="status"]').element).toBe(node)
+    expect(wrapper.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent).toContain('Imported and saved measured intervals.')
     await upload(wrapper, csv.replace('import_kwh', 'net_kwh'))
-    expect(wrapper.get('[role="status"]').element).toBe(node)
+    expect(wrapper.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent).toBe('')
     expect(wrapper.get('[role="alert"]').text()).toContain('CSV header')
     await wrapper.get('button.remove').trigger('click')
-    expect(wrapper.get('[role="status"]').element).toBe(node)
+    expect(wrapper.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent).toBe('Saved intervals removed.')
     await wrapper.setProps({ tariffScope: 'other' })
-    expect(wrapper.get('[role="status"]').element).toBe(node)
+    expect(wrapper.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent).toBe('')
   } finally {
     wrapper.unmount()

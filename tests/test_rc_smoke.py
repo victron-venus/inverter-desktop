@@ -58,25 +58,29 @@ class Extraction(unittest.TestCase):
 
     def test_traversal_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
+            archive = deb([('../escape', b'x', tarfile.REGTYPE)])
             with self.assertRaisesRegex(RuntimeError, 'Unsafe package'):
-                prepare.extract(deb([('../escape', b'x', tarfile.REGTYPE)]), Path(directory) / 'package')
+                prepare.extract(archive, Path(directory) / 'package')
             self.assertFalse((Path(directory) / 'escape').exists())
 
     def test_link_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
+            archive = deb([('usr/link', b'', tarfile.SYMTYPE)])
             with self.assertRaisesRegex(RuntimeError, 'Links'):
-                prepare.extract(deb([('usr/link', b'', tarfile.SYMTYPE)]), Path(directory) / 'package')
+                prepare.extract(archive, Path(directory) / 'package')
 
     def test_duplicate_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             rows = [('usr/bin/inverter-dashboard', b'x', tarfile.REGTYPE)] * 2
+            archive = deb(rows)
             with self.assertRaisesRegex(RuntimeError, 'Duplicate'):
-                prepare.extract(deb(rows), Path(directory) / 'package')
+                prepare.extract(archive, Path(directory) / 'package')
 
     def test_expanded_size_rejected(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(prepare, 'MAX_EXPANDED', 2):
+            archive = deb([('usr/bin/inverter-dashboard', b'abc', tarfile.REGTYPE)])
             with self.assertRaisesRegex(RuntimeError, 'Expanded archive cap'):
-                prepare.extract(deb([('usr/bin/inverter-dashboard', b'abc', tarfile.REGTYPE)]), Path(directory) / 'package')
+                prepare.extract(archive, Path(directory) / 'package')
 
     def test_pax_metadata_counts_against_decompression_cap(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(prepare, 'MAX_EXPANDED', 16384):
@@ -108,8 +112,9 @@ class Extraction(unittest.TestCase):
         result = prepare.PublicAssetRedirect().redirect_request(request, None, 302, '', {},
                       'https://release-assets.githubusercontent.com/inert')
         self.assertIsNone(result.get_header('Authorization'))
+        redirect = prepare.PublicAssetRedirect()
         with self.assertRaisesRegex(RuntimeError, 'Unexpected asset'):
-            prepare.PublicAssetRedirect().redirect_request(request, None, 302, '', {}, 'https://example.invalid/a')
+            redirect.redirect_request(request, None, 302, '', {}, 'https://example.invalid/a')
 
 
 class ScreenshotRuntime(unittest.TestCase):

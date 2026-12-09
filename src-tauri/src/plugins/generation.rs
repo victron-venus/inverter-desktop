@@ -1,6 +1,6 @@
 //! Revocable native ownership for one actual worker process. Only its opaque
 //! identity enters dashboard snapshots to bind clicks to the displayed instance.
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::watch;
 
 struct GenerationState {
@@ -40,11 +40,7 @@ impl GenerationLease {
         self.0.instance_id
     }
     pub fn is_active(&self) -> bool {
-        *self
-            .0
-            .active
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        *self.0.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub async fn cancelled(&self) {
@@ -56,11 +52,7 @@ impl GenerationLease {
     /// await, or dispatch native UI while holding this guard. Runtime lock order
     /// is authority -> generation; service code must never reverse that order.
     pub fn commit_if_active<T>(&self, commit: impl FnOnce() -> T) -> Result<T, String> {
-        let active = self
-            .0
-            .active
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let active = self.0.active.lock().unwrap_or_else(PoisonError::into_inner);
         if !*active {
             return Err("Plugin generation was revoked".into());
         }
@@ -68,11 +60,7 @@ impl GenerationLease {
     }
 
     pub(super) fn revoke(&self) {
-        let mut active = self
-            .0
-            .active
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut active = self.0.active.lock().unwrap_or_else(PoisonError::into_inner);
         *active = false;
         self.0.cancelled.send_replace(true);
     }

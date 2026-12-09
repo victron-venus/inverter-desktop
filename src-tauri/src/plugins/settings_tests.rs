@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    video_always_on_top, BTreeMap, BTreeSet, PluginManifest, PluginPermission, SettingsData,
+    SettingsSchema, Value, MAX_STRING, VIDEO_ALWAYS_ON_TOP,
+};
 use serde_json::json;
 
 fn manifest(schema: Value) -> PluginManifest {

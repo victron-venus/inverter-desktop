@@ -15,6 +15,9 @@ import time
 TIMEOUT = 180
 GRACE = 5
 MAX_SCRATCH = 256 * 1024**2
+SMOKE_HOME = '/home/smoke'
+IMAGEMAGICK_CONFIG = '/etc/ImageMagick-6'
+LIB64 = '/lib64'
 
 
 def require(value, message):
@@ -46,26 +49,26 @@ def sandbox_command(root, package, evidence, sync_fd, uid, gid, host_net, host_m
                '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/sbin', '/sbin',
                '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/run',
                '--dir', '/etc', '--dir', '/home', '--dir', '/package', '--dir', '/check',
-               '--bind', str(root / 'home'), '/home/smoke',
+               '--bind', str(root / 'home'), SMOKE_HOME,
                '--bind', str(root / 'tmp'), '/tmp',
                '--bind', str(evidence), '/evidence',
                '--ro-bind', str(package), '/package',
                '--ro-bind', str(Path(__file__).resolve().parent), '/check',
-               '--ro-bind', '/etc/ImageMagick-6', '/etc/ImageMagick-6']
-    if Path('/lib64').exists():
-        command += ['--ro-bind', '/lib64', '/lib64']
+               '--ro-bind', IMAGEMAGICK_CONFIG, IMAGEMAGICK_CONFIG]
+    if Path(LIB64).exists():
+        command += ['--ro-bind', LIB64, LIB64]
     for name in ('passwd', 'group', 'nsswitch.conf', 'hosts', 'machine-id'):
         command += ['--ro-bind', str(root / 'etc' / name), '/etc/' + name]
     for name in ('fonts', 'ssl/certs', 'ld.so.cache', 'ld.so.conf', 'ld.so.conf.d', 'os-release'):
         path = Path('/etc') / name
         if path.exists():
             command += ['--ro-bind', str(path.resolve()), '/etc/' + name]
-    values = {'PATH': '/usr/bin:/bin', 'HOME': '/home/smoke', 'LANG': 'C.UTF-8',
+    values = {'PATH': '/usr/bin:/bin', 'HOME': SMOKE_HOME, 'LANG': 'C.UTF-8',
               'PYTHONDONTWRITEBYTECODE': '1', 'SMOKE_HOST_NET_NS': host_net,
               'SMOKE_HOST_MNT_NS': host_mnt}
     for key, value in values.items():
         command += ['--setenv', key, value]
-    command += ['--chdir', '/home/smoke', '--remount-ro', '/', '--',
+    command += ['--chdir', SMOKE_HOME, '--remount-ro', '/', '--',
                 '/usr/bin/dbus-run-session', '--', '/usr/bin/python3', '-B', '/check/inside.py']
     return command
 

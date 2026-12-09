@@ -6,7 +6,7 @@
 
 use std::iter::{DoubleEndedIterator, ExactSizeIterator, FusedIterator};
 
-use crate::{translate::*, Variant};
+use crate::{translate::ToGlibPtr, Variant};
 
 // rustdoc-stripper-ignore-next
 /// Iterator over items in a variant.

@@ -116,52 +116,91 @@ def validate_tar_end(raw):
     raise RuntimeError('Missing tar end markers')
 
 
+def stripped_member_name(member):
+    """Package entries may carry leading ./ components; strip only those."""
+    name = member.name
+    while name.startswith('./'):
+        name = name[2:]
+    return name
+
+
+def require_safe_member(member, name, seen):
+    """Validate one archive entry and record its name."""
+    path = PurePosixPath(name)
+    require(not path.is_absolute() and '..' not in path.parts and name == path.as_posix(),
+            'Unsafe package path')
+    require(name not in seen and len(seen) < 4096, 'Duplicate or excessive package entries')
+    seen.add(name)
+    require(member.isdir() or member.isfile(), 'Links and special package entries are not allowed')
+    require(member.mode in (0o644, 0o755), 'Unexpected package permissions')
+    return path
+
+
+def write_member(archive, member, target):
+    """Bounded copy of one regular file member, created exclusively."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with archive.extractfile(member) as source, target.open('xb') as output:
+        remaining = member.size
+        while remaining:
+            chunk = source.read(min(1024 * 1024, remaining))
+            require(chunk, 'Truncated tar payload')
+            output.write(chunk)
+            remaining -= len(chunk)
+    target.chmod(member.mode)
+
+
 def extract(deb, destination):
     destination.mkdir(exist_ok=False)
     seen, total = set(), 0
     with tarfile.open(fileobj=io.BytesIO(bounded_tar(data_archive(deb))), mode='r:') as archive:
         for member in archive:
-            name = member.name
-            while name.startswith('./'):
-                name = name[2:]
+            name = stripped_member_name(member)
             if name in ('', '.') and member.isdir():
                 continue
-            path = PurePosixPath(name)
-            require(not path.is_absolute() and '..' not in path.parts and name == path.as_posix(),
-                    'Unsafe package path')
-            require(name not in seen and len(seen) < 4096, 'Duplicate or excessive package entries')
-            seen.add(name)
-            require(member.isdir() or member.isfile(), 'Links and special package entries are not allowed')
-            require(member.mode in (0o644, 0o755), 'Unexpected package permissions')
+            path = require_safe_member(member, name, seen)
             target = destination.joinpath(*path.parts)
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)
             else:
                 total += member.size
                 require(0 <= member.size <= MAX_EXPANDED and total <= MAX_EXPANDED, 'Expanded package cap')
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with archive.extractfile(member) as source, target.open('xb') as output:
-                    remaining = member.size
-                    while remaining:
-                        chunk = source.read(min(1024 * 1024, remaining))
-                        require(chunk, 'Truncated tar payload')
-                        output.write(chunk)
-                        remaining -= len(chunk)
-                target.chmod(member.mode)
+                write_member(archive, member, target)
     executable = destination / 'usr/bin/inverter-dashboard'
     require(executable.is_file() and executable.stat().st_mode & 0o111, 'Package executable missing')
     return hashlib.sha256(executable.read_bytes()).hexdigest(), len(seen), total
 
 
-def main():
-    require(sys.platform == 'linux', 'Artifact smoke preparation is hosted Linux only')
-    binding = json.loads(Path(sys.argv[1]).read_text())
+def reviewed_binding(path):
+    """Accept only a binding that describes this repository's reviewed RC."""
+    binding = json.loads(path.read_text())
     require(binding['activation'] == 'ACCEPTED_RC' and binding['repository'] == REPOSITORY,
             'Reviewed RC binding is not active')
     require(re.fullmatch(r'[0-9a-f]{40}', binding['source']) and
             re.fullmatch(r'v\d+\.\d+\.\d+-rc\.\d+', binding['tag']), 'Invalid source/tag')
     require(0 < binding['size'] <= MAX_PACKAGE and re.fullmatch(r'[0-9a-f]{64}', binding['sha256']),
             'Invalid package bounds')
+    return binding
+
+
+def confined_binding(value):
+    """Require the reviewed binding argument to stay inside this checkout."""
+    root = Path.cwd().resolve(strict=True)
+    candidate = value if value.is_absolute() else root / value
+    require(".." not in candidate.parts,
+            "Binding path must not traverse parent directories")
+    resolved = candidate.resolve(strict=True)
+    require(resolved.is_relative_to(root), "Binding path must stay inside the checkout")
+    # Permit system aliases above the checkout, but refuse caller symlinks within it.
+    for component in (candidate, *candidate.parents):
+        require(not (component.is_symlink() and component.resolve().is_relative_to(root)),
+                "Binding path must not contain a symlink")
+    require(resolved.is_file(), "Binding path must name a regular file")
+    return resolved
+
+
+def main():
+    require(sys.platform == 'linux', 'Artifact smoke preparation is hosted Linux only')
+    binding = reviewed_binding(confined_binding(Path(sys.argv[1])))
     root = Path(sys.argv[2]).resolve()
     root.mkdir(exist_ok=False, parents=True)
     prior = signal.getsignal(signal.SIGALRM)

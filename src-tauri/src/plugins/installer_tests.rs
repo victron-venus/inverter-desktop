@@ -1,10 +1,17 @@
 use super::super::package::{canonical_manifest_bytes, sha256_hex, PublisherTrust};
 use super::super::packaging::build_package;
 use super::super::protocol::{PluginManifest, PluginPermission};
-use super::*;
+use super::{
+    create_private_directory, fs, projected_package_entries, remove_owned_tree, time, tree_usage,
+    verify_archive_bytes, verify_pinned_archive_bytes, Arc, AtomicBool, BTreeSet, Duration, File,
+    Mutex, OpenOptions, Ordering, PackageManager, PackageVersion, Path, PathBuf, PluginHost,
+    SettingsCommit, SettingsStore, StoreState, TrustStore, VerifiedPackage, WorkerConfiguration,
+    WorkerState, MAX_SETTINGS_FILE_BYTES, MAX_STORE_BYTES, MAX_STORE_FILES, STORE_SENTINEL,
+};
 use ed25519_dalek::SigningKey;
 use serde_json::json;
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::OnceLock;
 
 const PLUGIN: &str = "test.installer";

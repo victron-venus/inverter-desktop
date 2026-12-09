@@ -479,81 +479,71 @@ fn display_id(surface: &str, id: &str) -> String {
     }
 }
 
-fn plan_ha(
+fn surface_shown(config: &FullConfig, surface: &str) -> bool {
+    if surface == "header" {
+        config.show_header_toggles.unwrap_or(true)
+    } else {
+        config.show_home_section.unwrap_or(true)
+    }
+}
+
+fn control_skipped(daemon: Option<&Value>, surface: &str, control: &LegacyControl) -> bool {
+    let target = control.entity.trim();
+    !control.enabled
+        || core_flag(target)
+        || (surface == "home"
+            && daemon
+                .and_then(|v| v.pointer("/features/ha"))
+                .and_then(Value::as_bool)
+                == Some(false))
+}
+
+fn control_icon(target: &str, label: &str) -> &'static str {
+    let lower = label.to_lowercase();
+    if target.starts_with("light.") {
+        return "light";
+    }
+    if ["laundry", "washer", "washing"]
+        .iter()
+        .any(|word| lower.contains(word))
+    {
+        return "washer";
+    }
+    "plug"
+}
+
+fn control_entry(
+    surface: &str,
+    order: usize,
+    control: &LegacyControl,
+    ids: &mut BTreeSet<String>,
+) -> Result<Value, MigrationError> {
+    let target = control.entity.trim();
+    if !entity(target) || !PRIMARY_DOMAINS.contains(&target.split_once('.').unwrap().0) {
+        return Err(MigrationError::UnsupportedControl);
+    }
+    if control.label.trim().is_empty()
+        || control.label.len() > 128
+        || control.label.chars().any(char::is_control)
+    {
+        return Err(MigrationError::InvalidSelection);
+    }
+    let id = display_id(surface, &control.id);
+    if !ids.insert(id.clone()) {
+        return Err(MigrationError::InvalidSelection);
+    }
+    let icon = control_icon(target, &control.label);
+    let order = u16::try_from(order).map_err(|_| MigrationError::CapacityExceeded)?;
+    Ok(
+        json!({"id":id,"surface":surface,"order":order,"label":control.label,"entity":target,"icon":icon}),
+    )
+}
+
+fn insert_sections(
     config: &FullConfig,
-    daemon: Option<&Value>,
-) -> Result<Option<PluginSeed>, MigrationError> {
-    if !config.ha_use_direct_api {
-        return Ok(None);
-    }
-    let base = ha_endpoint(config)?;
-    let token = text(&config.ha_longlived_token).ok_or(MigrationError::MissingCredentials)?;
-    if token.len() > 4096 || token.chars().any(char::is_control) {
-        return Err(MigrationError::MissingCredentials);
-    }
-    let mut result = seed(HA);
-    result.values.insert(
-        "ha_base_url".into(),
-        json!(base.as_str().trim_end_matches('/')),
-    );
-    result.secrets.insert("ha_token".into(), token.to_owned());
-    let mut selected = Vec::new();
-    let mut actions = BTreeSet::new();
-    let mut layout = Vec::new();
-    let mut ids = BTreeSet::new();
-    for surface in ["header", "home"] {
-        let shown = if surface == "header" {
-            config.show_header_toggles.unwrap_or(true)
-        } else {
-            config.show_home_section.unwrap_or(true)
-        };
-        // Hidden surfaces remain in retained configuration; no new action grant.
-        if !shown {
-            continue;
-        }
-        for (order, control) in controls(config, daemon, surface)?.into_iter().enumerate() {
-            let target = control.entity.trim();
-            if !control.enabled
-                || core_flag(target)
-                || (surface == "home"
-                    && daemon
-                        .and_then(|v| v.pointer("/features/ha"))
-                        .and_then(Value::as_bool)
-                        == Some(false))
-            {
-                continue;
-            }
-            if !entity(target) || !PRIMARY_DOMAINS.contains(&target.split_once('.').unwrap().0) {
-                return Err(MigrationError::UnsupportedControl);
-            }
-            if control.label.trim().is_empty()
-                || control.label.len() > 128
-                || control.label.chars().any(char::is_control)
-            {
-                return Err(MigrationError::InvalidSelection);
-            }
-            let id = display_id(surface, &control.id);
-            if !ids.insert(id.clone()) {
-                return Err(MigrationError::InvalidSelection);
-            }
-            add_entity(&mut selected, target)?;
-            actions.insert(target.to_owned());
-            let lower = control.label.to_lowercase();
-            let icon = if target.starts_with("light.") {
-                "light"
-            } else if ["laundry", "washer", "washing"]
-                .iter()
-                .any(|word| lower.contains(word))
-            {
-                "washer"
-            } else {
-                "plug"
-            };
-            layout.push(json!({"id":id,"surface":surface,"order":u16::try_from(order).map_err(|_|MigrationError::CapacityExceeded)?,"label":control.label,"entity":target,"icon":icon}));
-        }
-    }
-    let mut sections = BTreeMap::new();
-    let mut domains = Vec::new();
+    sections: &mut BTreeMap<String, bool>,
+    domains: &mut Vec<String>,
+) -> Result<(), MigrationError> {
     for (name, shown, domain) in [
         ("sensors", config.show_ha_sensors, "sensor,binary_sensor"),
         ("numbers", config.show_ha_numbers, "number"),
@@ -563,21 +553,30 @@ fn plan_ha(
         ("weather", config.show_ha_weather, "weather"),
     ] {
         let shown = shown.unwrap_or(true);
-        sections.insert(name, shown);
-        if shown {
-            if matches!(name, "numbers" | "covers" | "media" | "scenes") {
-                return Err(MigrationError::NeedsEntitySelection);
-            }
-            domains.extend(domain.split(',').map(str::to_owned));
+        sections.insert(name.into(), shown);
+        if !shown {
+            continue;
         }
+        if matches!(name, "numbers" | "covers" | "media" | "scenes") {
+            return Err(MigrationError::NeedsEntitySelection);
+        }
+        domains.extend(domain.split(',').map(str::to_owned));
     }
     for (name, shown) in [
         ("washer", config.show_washer),
         ("dryer", config.show_dryer),
         ("dishwasher", config.show_dishwasher),
     ] {
-        sections.insert(name, shown.unwrap_or(true));
+        sections.insert(name.into(), shown.unwrap_or(true));
     }
+    Ok(())
+}
+
+fn insert_remaining_entities(
+    config: &FullConfig,
+    result: &mut PluginSeed,
+    selected: &mut Vec<String>,
+) -> Result<(), MigrationError> {
     for (key, value) in [
         ("washer_remaining_entity", &config.ha_washer_entity),
         ("dryer_remaining_entity", &config.ha_dryer_entity),
@@ -591,7 +590,7 @@ fn plan_ha(
         ),
     ] {
         if let Some(value) = text(value) {
-            add_entity(&mut selected, value)?;
+            add_entity(selected, value)?;
             result.values.insert(key.into(), json!(value));
         }
     }
@@ -608,10 +607,18 @@ fn plan_ha(
     {
         let clamp = clamp.trim();
         if !clamp.is_empty() {
-            add_entity(&mut selected, clamp)?;
+            add_entity(selected, clamp)?;
         }
     }
-    let mut appliances = BTreeMap::new();
+    Ok(())
+}
+
+fn insert_appliances(
+    config: &FullConfig,
+    selected: &mut Vec<String>,
+    actions: &mut BTreeSet<String>,
+    appliances: &mut BTreeMap<String, String>,
+) -> Result<(), MigrationError> {
     for (role, shown, value) in [
         (
             "washer_start",
@@ -637,15 +644,63 @@ fn plan_ha(
         if shown == Some(false) {
             continue;
         }
-        if let Some(value) = text(value) {
-            add_entity(&mut selected, value)?;
-            if !PRIMARY_DOMAINS.contains(&value.split_once('.').unwrap().0) {
-                return Err(MigrationError::UnsupportedControl);
+        let Some(value) = text(value) else {
+            continue;
+        };
+        add_entity(selected, value)?;
+        if !PRIMARY_DOMAINS.contains(&value.split_once('.').unwrap().0) {
+            return Err(MigrationError::UnsupportedControl);
+        }
+        actions.insert(value.to_owned());
+        appliances.insert(role.into(), value.to_owned());
+    }
+    Ok(())
+}
+
+fn plan_ha(
+    config: &FullConfig,
+    daemon: Option<&Value>,
+) -> Result<Option<PluginSeed>, MigrationError> {
+    if !config.ha_use_direct_api {
+        return Ok(None);
+    }
+    let base = ha_endpoint(config)?;
+    let token = text(&config.ha_longlived_token).ok_or(MigrationError::MissingCredentials)?;
+    if token.len() > 4096 || token.chars().any(char::is_control) {
+        return Err(MigrationError::MissingCredentials);
+    }
+    let mut result = seed(HA);
+    result.values.insert(
+        "ha_base_url".into(),
+        json!(base.as_str().trim_end_matches('/')),
+    );
+    result.secrets.insert("ha_token".into(), token.to_owned());
+    let mut selected = Vec::new();
+    let mut actions = BTreeSet::new();
+    let mut layout = Vec::new();
+    let mut ids = BTreeSet::new();
+    for surface in ["header", "home"] {
+        // Hidden surfaces remain in retained configuration; no new action grant.
+        if !surface_shown(config, surface) {
+            continue;
+        }
+        for (order, control) in controls(config, daemon, surface)?.into_iter().enumerate() {
+            if control_skipped(daemon, surface, &control) {
+                continue;
             }
-            actions.insert(value.to_owned());
-            appliances.insert(role, value);
+            let entry = control_entry(surface, order, &control, &mut ids)?;
+            let target = control.entity.trim();
+            add_entity(&mut selected, target)?;
+            actions.insert(target.to_owned());
+            layout.push(entry);
         }
     }
+    let mut sections = BTreeMap::new();
+    let mut domains = Vec::new();
+    insert_sections(config, &mut sections, &mut domains)?;
+    insert_remaining_entities(config, &mut result, &mut selected)?;
+    let mut appliances = BTreeMap::new();
+    insert_appliances(config, &mut selected, &mut actions, &mut appliances)?;
     if layout.len() > 64 || actions.len() > 63 {
         return Err(MigrationError::CapacityExceeded);
     }
@@ -676,6 +731,44 @@ fn camera_identity(value: &str) -> bool {
             .chars()
             .any(|c| c.is_control() || matches!(c, '/' | '+' | '#'))
 }
+fn topic_identity(value: &str) -> bool {
+    value == "+" || camera_identity(value)
+}
+
+fn topic_belongs(plugin: &str, topic: &str) -> bool {
+    match plugin {
+        KERBEROS => topic.starts_with("kerberos/"),
+        RING => topic.starts_with("ring/"),
+        FRIGATE => !topic.starts_with("kerberos/") && !topic.starts_with("ring/"),
+        _ => false,
+    }
+}
+
+fn topic_valid(plugin: &str, topic: &str) -> bool {
+    let parts: Vec<_> = topic.split('/').collect();
+    match (plugin, parts.as_slice()) {
+        (KERBEROS, ["kerberos", "agent" | "hub", id]) => topic_identity(id),
+        (RING, ["ring", location, "camera", device, event, "state"]) => {
+            topic_identity(location)
+                && topic_identity(device)
+                && matches!(*event, "motion" | "ding" | "+")
+        }
+        (FRIGATE, _) => {
+            topic.len() <= 256
+                && !topic
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '+' | '#'))
+        }
+        _ => false,
+    }
+}
+
+fn push_unique_topic(topics: &mut Vec<String>, topic: &str) {
+    if !topics.iter().any(|value| value == topic) {
+        topics.push(topic.to_owned());
+    }
+}
+
 fn selected_topics(config: &FullConfig, plugin: &str) -> Result<Vec<String>, MigrationError> {
     let mut topics = Vec::new();
     for topic in config
@@ -689,45 +782,18 @@ fn selected_topics(config: &FullConfig, plugin: &str) -> Result<Vec<String>, Mig
         if topic == "kerberos/desktop/events" {
             if plugin == KERBEROS {
                 for native in ["kerberos/agent/+", "kerberos/hub/+"] {
-                    if !topics.iter().any(|v| v == native) {
-                        topics.push(native.to_owned());
-                    }
+                    push_unique_topic(&mut topics, native);
                 }
             }
             continue;
         }
-        let belongs = match plugin {
-            KERBEROS => topic.starts_with("kerberos/"),
-            RING => topic.starts_with("ring/"),
-            FRIGATE => !topic.starts_with("kerberos/") && !topic.starts_with("ring/"),
-            _ => false,
-        };
-        if !belongs {
+        if !topic_belongs(plugin, topic) {
             continue;
         }
-        let identifier = |v: &str| v == "+" || camera_identity(v);
-        let parts: Vec<_> = topic.split('/').collect();
-        let valid = match (plugin, parts.as_slice()) {
-            (KERBEROS, ["kerberos", "agent" | "hub", id]) => identifier(id),
-            (RING, ["ring", location, "camera", device, event, "state"]) => {
-                identifier(location)
-                    && identifier(device)
-                    && matches!(*event, "motion" | "ding" | "+")
-            }
-            (FRIGATE, _) => {
-                topic.len() <= 256
-                    && !topic
-                        .chars()
-                        .any(|c| c.is_control() || matches!(c, '+' | '#'))
-            }
-            _ => false,
-        };
-        if !valid || topic.len() > 512 {
+        if !topic_valid(plugin, topic) || topic.len() > 512 {
             return Err(MigrationError::UnsupportedCameraTopic);
         }
-        if !topics.iter().any(|value| value == topic) {
-            topics.push(topic.to_owned());
-        }
+        push_unique_topic(&mut topics, topic);
     }
     if topics.len() > 16 || topics.join(";").len() > 4096 || (plugin == FRIGATE && topics.len() > 1)
     {
@@ -736,18 +802,7 @@ fn selected_topics(config: &FullConfig, plugin: &str) -> Result<Vec<String>, Mig
     Ok(topics)
 }
 
-fn plan_camera(config: &FullConfig, plugin: &str) -> Result<Option<PluginSeed>, MigrationError> {
-    let topics = selected_topics(config, plugin)?;
-    if topics.is_empty() {
-        return Ok(None);
-    }
-    let plugin = match plugin {
-        FRIGATE => FRIGATE,
-        KERBEROS => KERBEROS,
-        RING => RING,
-        _ => return Ok(None),
-    };
-    let mut result = seed(plugin);
+fn insert_mqtt_broker(config: &FullConfig, result: &mut PluginSeed) -> Result<(), MigrationError> {
     let host = text(&config.mqtt_ha_host).ok_or(MigrationError::MissingCredentials)?;
     let port = config.mqtt_ha_port.unwrap_or(1883);
     if port == 0 || host.contains(['/', '@']) || host.chars().any(char::is_control) {
@@ -773,6 +828,112 @@ fn plan_camera(config: &FullConfig, plugin: &str) -> Result<Option<PluginSeed>, 
     {
         return Err(MigrationError::MissingCredentials);
     }
+    Ok(())
+}
+
+fn insert_live_urls(config: &FullConfig, result: &mut PluginSeed) -> Result<(), MigrationError> {
+    if config.camera_live_urls.is_empty() {
+        return Ok(());
+    }
+    if config.camera_live_urls.len() > 32 {
+        return Err(MigrationError::InvalidCameraMapping);
+    }
+    for (id, url) in &config.camera_live_urls {
+        if !camera_identity(id) {
+            return Err(MigrationError::InvalidCameraMapping);
+        }
+        http_url(url, true, true).map_err(|_| MigrationError::InvalidCameraMapping)?;
+    }
+    let mapping = serde_json::to_string(&config.camera_live_urls)
+        .map_err(|_| MigrationError::InvalidCameraMapping)?;
+    if mapping.len() > 16384 {
+        return Err(MigrationError::InvalidCameraMapping);
+    }
+    result.secrets.insert("camera_live_urls".into(), mapping);
+    Ok(())
+}
+
+fn snapshot_kind(url: &reqwest::Url) -> Result<&'static str, MigrationError> {
+    let extension = url
+        .path()
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "jpg" | "jpeg" => Ok("jpeg"),
+        "png" => Ok("png"),
+        "webp" => Ok("webp"),
+        "mp4" => Ok("video"),
+        _ if url.path().starts_with("/api/camera_proxy/") => Ok("jpeg"),
+        _ => Err(MigrationError::InvalidCameraMapping),
+    }
+}
+
+fn insert_ring_snapshot(
+    config: &FullConfig,
+    result: &mut PluginSeed,
+) -> Result<(), MigrationError> {
+    let Some(template) = text(&config.ring_snapshot_url_template) else {
+        return Ok(());
+    };
+    let rendered = template
+        .replace("{location_id}", "location")
+        .replace("{device_id}", "device")
+        .replace("{event}", "motion");
+    if rendered.contains(['{', '}']) {
+        return Err(MigrationError::InvalidCameraMapping);
+    }
+    let url = http_url(&rendered, true, false).map_err(|_| MigrationError::InvalidCameraMapping)?;
+    let authority = template
+        .split_once("://")
+        .ok_or(MigrationError::InvalidCameraMapping)?
+        .1
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.contains(['{', '}']) {
+        return Err(MigrationError::InvalidCameraMapping);
+    }
+    let mut base = url.clone();
+    base.set_query(None);
+    base.set_fragment(None);
+    // The origin is the stable authority even when placeholders occupy path segments.
+    base.set_path("/");
+    let kind = snapshot_kind(&url)?;
+    result.values.insert(
+        "snapshot_base_url".into(),
+        json!(base.as_str().trim_end_matches('/')),
+    );
+    result
+        .values
+        .insert("snapshot_media_kind".into(), json!(kind));
+    result
+        .secrets
+        .insert("snapshot_url_template".into(), template.to_owned());
+    if let Some(token) = text(&config.ha_longlived_token) {
+        if camera_ha_origin(config).is_some_and(|ha| ha.origin() == url.origin()) {
+            result
+                .secrets
+                .insert("snapshot_bearer_token".into(), token.to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn plan_camera(config: &FullConfig, plugin: &str) -> Result<Option<PluginSeed>, MigrationError> {
+    let topics = selected_topics(config, plugin)?;
+    if topics.is_empty() {
+        return Ok(None);
+    }
+    let plugin = match plugin {
+        FRIGATE => FRIGATE,
+        KERBEROS => KERBEROS,
+        RING => RING,
+        _ => return Ok(None),
+    };
+    let mut result = seed(plugin);
+    insert_mqtt_broker(config, &mut result)?;
     result.values.insert(
         if plugin == FRIGATE {
             "mqtt_topic"
@@ -788,82 +949,11 @@ fn plan_camera(config: &FullConfig, plugin: &str) -> Result<Option<PluginSeed>, 
             result.values.insert("frigate_base_url".into(), json!(base));
         }
     }
-    if plugin == KERBEROS && !config.camera_live_urls.is_empty() {
-        if config.camera_live_urls.len() > 32 {
-            return Err(MigrationError::InvalidCameraMapping);
-        }
-        for (id, url) in &config.camera_live_urls {
-            if !camera_identity(id) {
-                return Err(MigrationError::InvalidCameraMapping);
-            }
-            http_url(url, true, true).map_err(|_| MigrationError::InvalidCameraMapping)?;
-        }
-        let mapping = serde_json::to_string(&config.camera_live_urls)
-            .map_err(|_| MigrationError::InvalidCameraMapping)?;
-        if mapping.len() > 16384 {
-            return Err(MigrationError::InvalidCameraMapping);
-        }
-        result.secrets.insert("camera_live_urls".into(), mapping);
+    if plugin == KERBEROS {
+        insert_live_urls(config, &mut result)?;
     }
     if plugin == RING {
-        if let Some(template) = text(&config.ring_snapshot_url_template) {
-            let rendered = template
-                .replace("{location_id}", "location")
-                .replace("{device_id}", "device")
-                .replace("{event}", "motion");
-            if rendered.contains(['{', '}']) {
-                return Err(MigrationError::InvalidCameraMapping);
-            }
-            let url = http_url(&rendered, true, false)
-                .map_err(|_| MigrationError::InvalidCameraMapping)?;
-            let authority = template
-                .split_once("://")
-                .ok_or(MigrationError::InvalidCameraMapping)?
-                .1
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or_default();
-            if authority.contains(['{', '}']) {
-                return Err(MigrationError::InvalidCameraMapping);
-            }
-            let mut base = url.clone();
-            base.set_query(None);
-            base.set_fragment(None);
-            // The origin is the stable authority even when placeholders occupy path segments.
-            base.set_path("/");
-            let kind = match url
-                .path()
-                .rsplit('.')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "jpg" | "jpeg" => "jpeg",
-                "png" => "png",
-                "webp" => "webp",
-                "mp4" => "video",
-                _ if url.path().starts_with("/api/camera_proxy/") => "jpeg",
-                _ => return Err(MigrationError::InvalidCameraMapping),
-            };
-            result.values.insert(
-                "snapshot_base_url".into(),
-                json!(base.as_str().trim_end_matches('/')),
-            );
-            result
-                .values
-                .insert("snapshot_media_kind".into(), json!(kind));
-            result
-                .secrets
-                .insert("snapshot_url_template".into(), template.to_owned());
-            if let Some(token) = text(&config.ha_longlived_token) {
-                if camera_ha_origin(config).is_some_and(|ha| ha.origin() == url.origin()) {
-                    result
-                        .secrets
-                        .insert("snapshot_bearer_token".into(), token.to_owned());
-                }
-            }
-        }
+        insert_ring_snapshot(config, &mut result)?;
     }
     Ok(Some(result))
 }

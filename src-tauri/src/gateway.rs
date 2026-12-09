@@ -568,64 +568,79 @@ pub fn snapshot_to_state(snap: &GatewaySnapshot) -> InverterState {
     snapshot_to_state_with_instances(snap, GatewayInstances::default())
 }
 
-fn snapshot_to_state_with_instances(
-    snap: &GatewaySnapshot,
-    instances: GatewayInstances,
-) -> InverterState {
-    let mut st = InverterState {
-        gateway_snapshot: Some(true),
-        cached_snapshot: Some(false),
-        ..InverterState::default()
-    };
+fn instances(map: &HashMap<String, Value>) -> Vec<u32> {
+    let mut values: Vec<u32> = map
+        .keys()
+        .filter_map(|k| k.split('/').next()?.parse().ok())
+        .collect();
+    values.sort_unstable();
+    values.dedup();
+    values
+}
 
+fn device_name(map: &HashMap<String, Value>, inst: u32) -> Option<String> {
+    map.get(&format!("{inst}/CustomName"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            map.get(&format!("{inst}/ProductName"))
+                .and_then(|v| v.as_str())
+        })
+        .map(|s| s.to_string())
+}
+
+fn device_serial(map: &HashMap<String, Value>, inst: u32) -> Option<String> {
+    map.get(&format!("{inst}/Serial"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn device_text(map: &HashMap<String, Value>, inst: u32, leaf: &str) -> Option<String> {
+    map.get(&format!("{inst}/{leaf}"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+fn phase_total(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a + b),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        _ => None,
+    }
+}
+
+fn phase_available(map: &HashMap<String, Value>, path: &str, value: Option<f64>) -> Option<bool> {
+    // Present null values explicitly invalidate a phase; absent paths remain
+    // partial snapshots and must not invalidate unrelated dashboard fields.
+    map.get(path)
+        .filter(|value| value.is_null() || num(value).is_some())
+        .map(|_| value.is_some())
+}
+
+fn map_grid(snap: &GatewaySnapshot, st: &mut InverterState) {
     let g1 = path_num(&snap.system, "0/Ac/Grid/L1/Power");
     let g2 = path_num(&snap.system, "0/Ac/Grid/L2/Power");
     st.g1 = g1;
     st.g2 = g2;
-    // Present null values explicitly invalidate a phase; absent paths remain
-    // partial snapshots and must not invalidate unrelated dashboard fields.
-    st.grid_l1_available = snap
-        .system
-        .get("0/Ac/Grid/L1/Power")
-        .filter(|value| value.is_null() || num(value).is_some())
-        .map(|_| g1.is_some());
-    st.grid_l2_available = snap
-        .system
-        .get("0/Ac/Grid/L2/Power")
-        .filter(|value| value.is_null() || num(value).is_some())
-        .map(|_| g2.is_some());
-    st.gt = match (g1, g2) {
-        (Some(a), Some(b)) => Some(a + b),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        _ => None,
-    };
+    st.grid_l1_available = phase_available(&snap.system, "0/Ac/Grid/L1/Power", g1);
+    st.grid_l2_available = phase_available(&snap.system, "0/Ac/Grid/L2/Power", g2);
+    st.gt = phase_total(g1, g2);
+}
 
+fn map_consumption(snap: &GatewaySnapshot, st: &mut InverterState) {
     let t1 = path_num(&snap.system, "0/Ac/Consumption/L1/Power");
     let t2 = path_num(&snap.system, "0/Ac/Consumption/L2/Power");
     st.t1 = t1;
     st.t2 = t2;
-    st.tt = match (t1, t2) {
-        (Some(a), Some(b)) => Some(a + b),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        _ => None,
-    };
+    st.tt = phase_total(t1, t2);
+}
 
-    // Bank V/I/P/SoC: prefer SmartShunt (same as LAN `apply_cerbo_to_state`).
-    // system/0/Dc/Battery/* is a parallel aggregate and often disagrees with the shunt
-    // (e.g. 25.2 A system vs 23.5 A shunt) — that was the IGW vs MQTT mismatch.
-    // Filled after the battery device list below.
-
+fn map_vebus(snap: &GatewaySnapshot, st: &mut InverterState) {
     // VE.Bus: first instance with Hub4 setpoint / State.
     let mut setpoint = None;
     let mut inv_state = None;
-    let mut vebus_insts: Vec<u32> = snap
-        .vebus
-        .keys()
-        .filter_map(|k| k.split('/').next()?.parse().ok())
-        .collect();
-    vebus_insts.sort_unstable();
-    vebus_insts.dedup();
-    for inst in vebus_insts {
+    for inst in instances(&snap.vebus) {
         let sp = path_num(&snap.vebus, &format!("{inst}/Hub4/L1/AcPowerSetpoint"));
         let state_code = path_num(&snap.vebus, &format!("{inst}/State"));
         if setpoint.is_none() {
@@ -639,52 +654,32 @@ fn snapshot_to_state_with_instances(
     }
     st.setpoint = setpoint;
     st.inverter_state = inv_state;
+}
 
+fn map_mppt(snap: &GatewaySnapshot, st: &mut InverterState) -> (f64, bool) {
     // MPPT chargers
-    let mut charger_insts: Vec<u32> = snap
-        .solarcharger
-        .keys()
-        .filter_map(|k| k.split('/').next()?.parse().ok())
-        .collect();
-    charger_insts.sort_unstable();
-    charger_insts.dedup();
     let mut mppts = Vec::new();
     let mut mppt_powers = Vec::new();
-    for inst in charger_insts {
+    for inst in instances(&snap.solarcharger) {
         let power = path_num(&snap.solarcharger, &format!("{inst}/Yield/Power"))
             .or_else(|| path_num(&snap.solarcharger, &format!("{inst}/Dc/0/Power")));
         let current = path_num(&snap.solarcharger, &format!("{inst}/Dc/0/Current"));
         let pv_v = path_num(&snap.solarcharger, &format!("{inst}/Pv/V"));
-        let name = snap
-            .solarcharger
-            .get(&format!("{inst}/CustomName"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                snap.solarcharger
-                    .get(&format!("{inst}/ProductName"))
-                    .and_then(|v| v.as_str())
-            })
-            .map(|s| s.to_string());
-        if power.is_some() || current.is_some() || name.is_some() {
-            if let Some(p) = power {
-                mppt_powers.push(p);
-            }
-            let serial = snap
-                .solarcharger
-                .get(&format!("{inst}/Serial"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-            mppts.push(MpptCharger {
-                name,
-                serial,
-                instance: Some(inst),
-                pv_voltage: pv_v,
-                current,
-                power,
-            });
+        let name = device_name(&snap.solarcharger, inst);
+        if power.is_none() && current.is_none() && name.is_none() {
+            continue;
         }
+        if let Some(p) = power {
+            mppt_powers.push(p);
+        }
+        mppts.push(MpptCharger {
+            name,
+            serial: device_serial(&snap.solarcharger, inst),
+            instance: Some(inst),
+            pv_voltage: pv_v,
+            current,
+            power,
+        });
     }
     let mppt_total: f64 = mppt_powers.iter().sum();
     let has_mppt = !mppts.is_empty();
@@ -693,42 +688,29 @@ fn snapshot_to_state_with_instances(
         st.mppt_individual = Some(mppt_powers);
         st.mppt_total = Some(mppt_total);
     }
+    (mppt_total, has_mppt)
+}
 
+fn map_pv(snap: &GatewaySnapshot, st: &mut InverterState) -> (f64, bool) {
     // AC PV inverters
-    let mut pv_insts: Vec<u32> = snap
-        .pvinverter
-        .keys()
-        .filter_map(|k| k.split('/').next()?.parse().ok())
-        .collect();
-    pv_insts.sort_unstable();
-    pv_insts.dedup();
     let mut pvs = Vec::new();
     let mut pv_powers = Vec::new();
-    for inst in pv_insts {
+    for inst in instances(&snap.pvinverter) {
         let power = path_num(&snap.pvinverter, &format!("{inst}/Ac/Power"))
             .or_else(|| path_num(&snap.pvinverter, &format!("{inst}/Ac/L1/Power")));
-        let name = snap
-            .pvinverter
-            .get(&format!("{inst}/CustomName"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                snap.pvinverter
-                    .get(&format!("{inst}/ProductName"))
-                    .and_then(|v| v.as_str())
-            })
-            .map(|s| s.to_string());
-        if let Some(p) = power {
-            pv_powers.push(p);
-            pvs.push(PvInverter {
-                name,
-                serial: None,
-                instance: Some(inst),
-                voltage: path_num(&snap.pvinverter, &format!("{inst}/Ac/L1/Voltage")),
-                current: path_num(&snap.pvinverter, &format!("{inst}/Ac/L1/Current")),
-                power: Some(p),
-            });
-        }
+        let name = device_name(&snap.pvinverter, inst);
+        let Some(p) = power else {
+            continue;
+        };
+        pv_powers.push(p);
+        pvs.push(PvInverter {
+            name,
+            serial: None,
+            instance: Some(inst),
+            voltage: path_num(&snap.pvinverter, &format!("{inst}/Ac/L1/Voltage")),
+            current: path_num(&snap.pvinverter, &format!("{inst}/Ac/L1/Current")),
+            power: Some(p),
+        });
     }
     let pv_total: f64 = pv_powers.iter().sum();
     let has_pv = !pvs.is_empty();
@@ -736,118 +718,86 @@ fn snapshot_to_state_with_instances(
         st.pv_inverters = Some(pvs);
         st.pv_inverter_individual = Some(pv_powers.clone());
     }
+    (pv_total, has_pv)
+}
 
-    // Only set when we saw at least one producer — Some(0) would overwrite a
-    // richer LAN MQTT value if both sources briefly race.
-    if has_mppt || has_pv {
-        st.solar_total = Some(mppt_total + pv_total);
-    }
-
+fn map_batteries(snap: &GatewaySnapshot) -> Vec<Battery> {
     // Battery devices (for multi-battery UI)
-    let mut bat_insts: Vec<u32> = snap
-        .battery
-        .keys()
-        .filter_map(|k| k.split('/').next()?.parse().ok())
-        .collect();
-    bat_insts.sort_unstable();
-    bat_insts.dedup();
     let mut bats = Vec::new();
-    for inst in bat_insts {
+    for inst in instances(&snap.battery) {
         let voltage = path_num(&snap.battery, &format!("{inst}/Dc/0/Voltage"));
         let current = path_num(&snap.battery, &format!("{inst}/Dc/0/Current"));
         let power = path_num(&snap.battery, &format!("{inst}/Dc/0/Power"));
         let soc = path_num(&snap.battery, &format!("{inst}/Soc"));
-        let name = snap
-            .battery
-            .get(&format!("{inst}/CustomName"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                snap.battery
-                    .get(&format!("{inst}/ProductName"))
-                    .and_then(|v| v.as_str())
-            })
-            .map(|s| s.to_string());
-        let serial = snap
-            .battery
-            .get(&format!("{inst}/Serial"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
-        if voltage.is_some() || power.is_some() || current.is_some() || name.is_some() {
-            let bat_state = current.map(crate::mqtt::MqttClient::state_from_current);
-            // Cerbo publishes TimeToGo in seconds (null when idle). Same formatter as LAN MQTT.
-            let mut time_to_go = path_num(&snap.battery, &format!("{inst}/TimeToGo"))
-                .and_then(crate::mqtt::MqttClient::format_time_to_go);
-            // Only meaningful while charging/discharging (mirrors apply_cerbo_to_state).
-            if !matches!(bat_state.as_deref(), Some("Charging") | Some("Discharging")) {
-                time_to_go = None;
-            }
-            bats.push(Battery {
-                name,
-                serial,
-                instance: Some(inst),
-                soc,
-                voltage,
-                current,
-                power,
-                state: bat_state,
-                time_to_go,
-                max_cell_voltage: path_num(&snap.battery, &format!("{inst}/System/MaxCellVoltage")),
-                max_voltage_cell_id: snap
-                    .battery
-                    .get(&format!("{inst}/System/MaxVoltageCellId"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                min_cell_voltage: path_num(&snap.battery, &format!("{inst}/System/MinCellVoltage")),
-                min_voltage_cell_id: snap
-                    .battery
-                    .get(&format!("{inst}/System/MinVoltageCellId"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-            });
+        let name = device_name(&snap.battery, inst);
+        let serial = device_serial(&snap.battery, inst);
+        if voltage.is_none() && power.is_none() && current.is_none() && name.is_none() {
+            continue;
         }
+        let bat_state = current.map(crate::mqtt::MqttClient::state_from_current);
+        // Cerbo publishes TimeToGo in seconds (null when idle). Same formatter as LAN MQTT.
+        let mut time_to_go = path_num(&snap.battery, &format!("{inst}/TimeToGo"))
+            .and_then(crate::mqtt::MqttClient::format_time_to_go);
+        // Only meaningful while charging/discharging (mirrors apply_cerbo_to_state).
+        if !matches!(bat_state.as_deref(), Some("Charging") | Some("Discharging")) {
+            time_to_go = None;
+        }
+        bats.push(Battery {
+            name,
+            serial,
+            instance: Some(inst),
+            soc,
+            voltage,
+            current,
+            power,
+            state: bat_state,
+            time_to_go,
+            max_cell_voltage: path_num(&snap.battery, &format!("{inst}/System/MaxCellVoltage")),
+            max_voltage_cell_id: device_text(&snap.battery, inst, "System/MaxVoltageCellId"),
+            min_cell_voltage: path_num(&snap.battery, &format!("{inst}/System/MinCellVoltage")),
+            min_voltage_cell_id: device_text(&snap.battery, inst, "System/MinVoltageCellId"),
+        });
     }
-    if !bats.is_empty() {
-        // Bank totals from SmartShunt only (never sum chains — double-counts).
-        if let Some(shunt) = bats.iter().find(|b| {
-            b.name
-                .as_deref()
-                .unwrap_or("")
-                .to_lowercase()
-                .contains("shunt")
-        }) {
+    bats
+}
+
+fn apply_system_battery(snap: &GatewaySnapshot, st: &mut InverterState) {
+    let batt_v = path_num(&snap.system, "0/Dc/Battery/Voltage");
+    st.battery_voltage = batt_v;
+    st.battery_current = path_num(&snap.system, "0/Dc/Battery/Current");
+    st.battery_power = path_num(&snap.system, "0/Dc/Battery/Power");
+    st.battery_soc = batt_v.map(voltage_soc);
+}
+
+fn apply_battery_totals(snap: &GatewaySnapshot, st: &mut InverterState, bats: Vec<Battery>) {
+    if bats.is_empty() {
+        apply_system_battery(snap, st);
+        return;
+    }
+    // Bank totals from SmartShunt only (never sum chains — double-counts).
+    match bats.iter().find(|b| {
+        b.name
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("shunt")
+    }) {
+        Some(shunt) => {
             st.battery_voltage = shunt.voltage;
             st.battery_current = Some(shunt.current.unwrap_or(0.0));
             st.battery_power = Some(shunt.power.unwrap_or(0.0));
             st.battery_soc = shunt.voltage.map(voltage_soc);
-        } else {
-            let batt_v = path_num(&snap.system, "0/Dc/Battery/Voltage");
-            st.battery_voltage = batt_v;
-            st.battery_current = path_num(&snap.system, "0/Dc/Battery/Current");
-            st.battery_power = path_num(&snap.system, "0/Dc/Battery/Power");
-            st.battery_soc = batt_v.map(voltage_soc);
         }
-        st.batteries = Some(bats);
-    } else {
-        let batt_v = path_num(&snap.system, "0/Dc/Battery/Voltage");
-        st.battery_voltage = batt_v;
-        st.battery_current = path_num(&snap.system, "0/Dc/Battery/Current");
-        st.battery_power = path_num(&snap.system, "0/Dc/Battery/Power");
-        st.battery_soc = batt_v.map(voltage_soc);
+        None => apply_system_battery(snap, st),
     }
+    st.batteries = Some(bats);
+}
 
+fn map_loads(snap: &GatewaySnapshot) -> (HashMap<String, f64>, HashMap<String, String>) {
     // Active loads from acload
-    let mut load_insts: Vec<u32> = snap
-        .acload
-        .keys()
-        .filter_map(|k| k.split('/').next()?.parse().ok())
-        .collect();
-    load_insts.sort_unstable();
-    load_insts.dedup();
     let mut loads = HashMap::new();
     let mut load_names = HashMap::new();
-    for inst in load_insts {
+    for inst in instances(&snap.acload) {
         if !device_connected(&snap.acload, inst) {
             continue;
         }
@@ -857,24 +807,49 @@ fn snapshot_to_state_with_instances(
                 .filter(|value| !value.is_boolean())
                 .and_then(num)
         });
-        if let Some(p) = power {
-            let key = inst.to_string();
-            loads.insert(key.clone(), p);
-            if let Some(name) = snap
-                .acload
-                .get(&format!("{inst}/CustomName"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    snap.acload
-                        .get(&format!("{inst}/ProductName"))
-                        .and_then(|v| v.as_str())
-                })
-            {
-                load_names.insert(key, name.to_string());
-            }
+        let Some(p) = power else {
+            continue;
+        };
+        let key = inst.to_string();
+        loads.insert(key.clone(), p);
+        if let Some(name) = device_name(&snap.acload, inst) {
+            load_names.insert(key, name);
         }
     }
+    (loads, load_names)
+}
+
+fn snapshot_to_state_with_instances(
+    snap: &GatewaySnapshot,
+    instances: GatewayInstances,
+) -> InverterState {
+    let mut st = InverterState {
+        gateway_snapshot: Some(true),
+        cached_snapshot: Some(false),
+        ..InverterState::default()
+    };
+
+    map_grid(snap, &mut st);
+    map_consumption(snap, &mut st);
+
+    // Bank V/I/P/SoC: prefer SmartShunt (same as LAN `apply_cerbo_to_state`).
+    // system/0/Dc/Battery/* is a parallel aggregate and often disagrees with the shunt
+    // (e.g. 25.2 A system vs 23.5 A shunt) — that was the IGW vs MQTT mismatch.
+    // Filled after the battery device list below.
+    map_vebus(snap, &mut st);
+    let (mppt_total, has_mppt) = map_mppt(snap, &mut st);
+    let (pv_total, has_pv) = map_pv(snap, &mut st);
+
+    // Only set when we saw at least one producer — Some(0) would overwrite a
+    // richer LAN MQTT value if both sources briefly race.
+    if has_mppt || has_pv {
+        st.solar_total = Some(mppt_total + pv_total);
+    }
+
+    let bats = map_batteries(snap);
+    apply_battery_totals(snap, &mut st, bats);
+
+    let (loads, load_names) = map_loads(snap);
     // A successful GET is the full current aggregate, even when its empty
     // acload bucket is omitted on the wire. Explicit empty maps replace old
     // readings; None would make the frontend's partial-update merge retain them.

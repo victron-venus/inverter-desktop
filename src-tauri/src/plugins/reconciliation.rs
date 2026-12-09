@@ -9,7 +9,7 @@ use crate::plugin_config::DesktopPluginConfig;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize)]
@@ -40,7 +40,7 @@ impl Reconciliation {
     pub(super) fn statuses(&self) -> Vec<ConfiguredStatus> {
         self.desired
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .statuses
             .values()
             .cloned()
@@ -50,7 +50,7 @@ impl Reconciliation {
     pub(super) fn error(&self) -> Option<String> {
         self.desired
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .error
             .clone()
     }
@@ -58,7 +58,7 @@ impl Reconciliation {
     pub(super) fn contains(&self, id: &str) -> bool {
         self.desired
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .statuses
             .contains_key(id)
     }
@@ -98,7 +98,7 @@ impl PackageApplication {
             .reconciliation
             .desired
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = desired;
+            .unwrap_or_else(PoisonError::into_inner) = desired;
         (self.0.changed)();
     }
 
@@ -109,7 +109,7 @@ impl PackageApplication {
             .reconciliation
             .desired
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         let Desired {
             declarations,
             statuses,
@@ -139,7 +139,7 @@ impl PackageApplication {
             .reconciliation
             .desired
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         change.apply(&mut desired.declarations, id);
         desired.statuses.remove(id);
     }
@@ -165,7 +165,7 @@ impl PackageApplication {
                 .reconciliation
                 .desired
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .statuses
                 .get_mut(id)
             {
@@ -208,7 +208,7 @@ impl PackageApplication {
                 .reconciliation
                 .desired
                 .lock()
-                .unwrap_or_else(|error| error.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             if let Some(error) = &desired.error {
                 return Err(error.clone());
             }
@@ -287,7 +287,7 @@ impl PackageApplication {
                 .0
                 .local_build_root
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .clone();
             root.map(|root| {
                 super::super::local_builds::selected(&root, &self.0.target, id, &artifact.sha256)
@@ -309,7 +309,7 @@ impl PackageApplication {
                 .reconciliation
                 .desired
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .statuses
                 .get_mut(id)
             {

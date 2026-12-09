@@ -90,7 +90,7 @@ impl Verifier {
         ))]
         {
             let result = rustls_native_certs::load_native_certs();
-            let (added, ignored) = root_store.add_parsable_certificates(result.certs);
+            let (_, ignored) = root_store.add_parsable_certificates(result.certs);
             if ignored > 0 {
                 log::warn!("{ignored} platform CA root certificates were ignored due to errors");
             }
@@ -106,9 +106,11 @@ impl Verifier {
                 return Err(rustls::Error::General(
                     "No CA certificates were loaded from the system".to_owned(),
                 ));
-            } else {
-                log::debug!("Loaded {added} CA root certificates from the system");
             }
+            log::debug!(
+                "Loaded CA root certificates from the system; {} trust anchor(s) available",
+                root_store.len()
+            );
         }
 
         #[cfg(target_arch = "wasm32")]
