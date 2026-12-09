@@ -26,9 +26,21 @@ dist-ssr
 # Rust/Cargo
 target/
 Cargo.lock
+!desktop-plugins/frigate/Cargo.lock
+!desktop-plugins/home-assistant/Cargo.lock
+!desktop-plugins/kerberos/Cargo.lock
+!desktop-plugins/ring/Cargo.lock
+!desktop-plugins/camera-common/Cargo.lock
+!desktop-plugins/worker-protocol/Cargo.lock
 src-tauri/advisory-db/
 
 # Fuzzing artifacts
+!fuzz/Cargo.lock
+/fuzz/artifacts/
+/fuzz/coverage/
+/fuzz/corpus/*/crash-*
+/fuzz/corpus/*/leak-*
+/fuzz/corpus/*/timeout-*
 src-tauri/fuzz/artifacts/
 src-tauri/fuzz/corpus/*/crash-*
 src-tauri/fuzz/corpus/*/leak-*
@@ -81,3 +93,15 @@ C*.md
 /release-output/
 /.release-plan.json
 /.release-inputs.json
+
+# Public contribution policy is maintained project documentation.
+!CONTRIBUTING.md
+
+# Public governance and the isolated optimized GLib regression lock.
+!CODE_OF_CONDUCT.md
+!tests/glib-variant-regression/Cargo.lock
+
+# Disposable real-browser acceptance evidence.
+.compatibility/
+A*S.md
+installTorrServerMac.sh

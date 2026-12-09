@@ -2,17 +2,6 @@ name: Cargo Audit
 
 on:
   workflow_call: {}
-  push:
-    branches: [main]
-    paths:
-      - 'src-tauri/Cargo.toml'
-      - 'src-tauri/Cargo.lock'
-  pull_request:
-    branches: [main]
-  schedule:
-    # Run weekly on Mondays at 08:00 UTC to catch newly published advisories.
-    - cron: '0 8 * * 1'
-
 permissions:
   contents: read
 
@@ -22,7 +11,7 @@ concurrency:
 
 jobs:
   cargo-audit:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,7 +24,7 @@ jobs:
             echo "any_changed=true" >> "$GITHUB_OUTPUT"
           else
             base="${{ github.event.pull_request.base.sha || github.event.before }}"
-            if git diff --name-only "$base" "${{ github.sha }}" | grep -qE '^src-tauri/Cargo\.(toml|lock)$'; then
+            if git diff --name-only "$base" "${{ github.sha }}" | grep -qE '^(\.github/workflows/cargo-audit\.yml|(src-tauri|desktop-plugins/[^/]+|fuzz|tests/glib-variant-regression)/Cargo\.(toml|lock)|src-tauri/vendor/glib-0\.18\.5/.*)$'; then
               echo "any_changed=true" >> "$GITHUB_OUTPUT"
             else
               echo "any_changed=false" >> "$GITHUB_OUTPUT"
@@ -44,17 +33,24 @@ jobs:
 
       - name: Harden the runner (Audit all outbound calls)
         if: steps.changed.outputs.any_changed == 'true'
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         if: steps.changed.outputs.any_changed == 'true'
 
-      - uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.changed.outputs.any_changed == 'true'
         with:
-          workspaces: ./src-tauri -> target
+          workspaces: |
+            src-tauri -> target
+            desktop-plugins/frigate -> target
+            desktop-plugins/home-assistant -> target
+            desktop-plugins/kerberos -> target
+            desktop-plugins/ring -> target
+            desktop-plugins/camera-common -> target
+            desktop-plugins/worker-protocol -> target
 
       - name: Install cargo-audit
         if: steps.changed.outputs.any_changed == 'true'
@@ -63,34 +59,35 @@ jobs:
       - name: Fetch dependencies
         if: steps.changed.outputs.any_changed == 'true'
         working-directory: src-tauri
-        # Ensures the local crates.io index matches Cargo.lock exactly before
-        # auditing. Without this, a stale cached index (from rust-cache) can
-        # cause cargo-audit to panic while building its dependency tree with
-        # "invalid Cargo.lock dependency tree: Resolution(...)".
-        # --locked is intentionally omitted: a stale restored rust-cache
-        # registry can make even a plain fetch look like it needs to change
-        # Cargo.lock, which --locked would then hard-fail on. Cargo.lock
-        # itself is never modified by `cargo fetch` unless it is genuinely
-        # incompatible with Cargo.toml.
-        run: cargo fetch
+        # Fetch the committed graph. An audit must not silently resolve a
+        # different lockfile when a restored registry cache is stale.
+        run: cargo fetch --locked
 
       - name: Run cargo audit
         if: steps.changed.outputs.any_changed == 'true'
         working-directory: src-tauri
-        # rustls-webpki 0.102.x advisories — transitive via rumqttc 0.25,
-        # no semver-compatible fix available. Remove ignores when rumqttc
-        # upgrades to webpki >= 0.103.
-        # quick-xml 0.39.x advisories — transitive via plist 1.9.0 → tauri,
-        # plist requires ^0.39.2, upstream needs to update.
-        run: >
-          cargo audit
-          --ignore RUSTSEC-2026-0099
-          --ignore RUSTSEC-2026-0049
-          --ignore RUSTSEC-2026-0098
-          --ignore RUSTSEC-2026-0104
-          --ignore RUSTSEC-2026-0194
-          --ignore RUSTSEC-2026-0195
+        # The current lockfile no longer contains the former vulnerable
+        # rustls-webpki/quick-xml versions. Do not retain stale advisory ignores.
+        run: cargo audit
+
+      - name: Audit the independent workers and shared protocol
+        if: steps.changed.outputs.any_changed == 'true'
+        # Host-only advisory exceptions do not apply to the separate workers.
+        run: |
+          for plugin in frigate home-assistant kerberos ring camera-common worker-protocol; do
+            cargo fetch --locked --manifest-path "desktop-plugins/$plugin/Cargo.toml"
+            cargo audit --file "desktop-plugins/$plugin/Cargo.lock"
+          done
+
+      - name: Audit fuzz and native regression dependencies
+        if: steps.changed.outputs.any_changed == 'true'
+        run: |
+          for project in fuzz tests/glib-variant-regression; do
+            cargo fetch --locked --manifest-path "$project/Cargo.toml"
+            cargo audit --file "$project/Cargo.lock"
+          done
 
       - name: Skip (no Cargo changes)
         if: steps.changed.outputs.any_changed != 'true'
         run: echo "No Cargo changes — audit skipped"
+    timeout-minutes: 30

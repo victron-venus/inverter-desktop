@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from macos_release import verify_bundle, verify_dmg, verify_zip
+
 root = Path.cwd()
 out = root / "release-output" / "desktop"
 out.mkdir(parents=True, exist_ok=True)
@@ -25,7 +27,16 @@ for base in bases:
     if not bundle.exists():
         continue
     for path in sorted(bundle.rglob("*")):
+        # Tauri caches its bundler helpers (linuxdeploy, plugins) under
+        # bundle/<format>/tools/. Those are AppImages too, but they are build
+        # inputs, not products: verifying one as the application package fails
+        # on the missing usr/bin/inverter-dashboard payload. Every real
+        # installer sits exactly one level below the bundle as <format>/<file>,
+        # so anything deeper is a helper and is skipped rather than collected.
+        if len(path.relative_to(bundle).parts) != 2:
+            continue
         if path.is_dir() and path.suffix == ".app":
+            verify_bundle(path)
             if (root / ".release-plan.json").exists():
                 subprocess.run(
                     [
@@ -51,6 +62,7 @@ for base in bases:
                 ],
                 check=True,
             )
+            verify_zip(dest, path)
             found += 1
         elif (
             path.is_file()
@@ -69,12 +81,18 @@ for base in bases:
                 )
             )
         ):
+            if path.suffix == ".dmg":
+                applications = list(bundle.glob("macos/*.app"))
+                if len(applications) != 1:
+                    raise ValueError("Expected one built macOS application")
+                verify_dmg(path, applications[0])
             if (root / ".release-plan.json").exists():
-                kind = (
-                    "linux"
-                    if path.suffix in {".deb", ".rpm", ".AppImage"}
-                    else "windows" if path.suffix in {".exe", ".msi"} else None
-                )
+                if path.suffix in {".deb", ".rpm", ".AppImage"}:
+                    kind = "linux"
+                elif path.suffix in {".exe", ".msi"}:
+                    kind = "windows"
+                else:
+                    kind = None
                 if kind:
                     subprocess.run(
                         [

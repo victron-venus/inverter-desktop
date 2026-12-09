@@ -1,9 +1,14 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import SidePanel from '../components/SidePanel.vue'
+import type { DashboardControlView, LockState } from '../dashboardControlView'
+import en from '../i18n/en'
 
 vi.mock('vue-i18n', () => ({
-  useI18n: () => ({ t: (key: string) => key }),
+  useI18n: () => ({
+    t: (key: string) =>
+      key.startsWith('lock.') ? (en.lock[key.slice(5) as keyof typeof en.lock] ?? key) : key,
+  }),
 }))
 
 const baseProps = {
@@ -18,28 +23,6 @@ const baseProps = {
   pumpSwitch: false,
   homeButtons: [],
   buttonStates: {},
-  haSensors: [{ entity_id: 'sensor.temp', name: 'Temp', state: '23', unit: '°C' }],
-  haNumbers: [
-    { entity_id: 'number.limit', name: 'Limit', value: 50, min: 0, max: 100, step: 1, unit: '%' },
-  ],
-  haCovers: [],
-  haMediaPlayers: [],
-  haScenes: [],
-  haWeather: null,
-  appConfig: {
-    show_ha_sensors: true,
-    show_ha_numbers: true,
-    show_ha_covers: true,
-    show_ha_media: true,
-    show_ha_scenes: true,
-    show_ha_weather: true,
-    show_ev: true,
-    show_washer: true,
-    show_dryer: true,
-    show_dishwasher: true,
-    show_home_section: true,
-    show_console: true,
-  },
 }
 
 describe('SidePanel', () => {
@@ -126,6 +109,45 @@ describe('SidePanel', () => {
     expect(wrapper.find('.home-tile-label').text().replace(/\s+/g, ' ')).toContain('Garage opener')
   })
 
+  it('keeps a pending Home control labeled and blocks repeat actions until it settles', async () => {
+    const activate = vi.fn()
+    const control = {
+      id: 'lamp',
+      label: 'Living room lamp',
+      entity: 'light.living_room',
+      state: 'on' as const,
+      activate,
+    }
+    const wrapper = mount(SidePanel, {
+      props: {
+        ...baseProps,
+        showHomeSection: true,
+        controlsConnected: true,
+        homeButtons: [control],
+      },
+    })
+    const button = wrapper.get('button.classic-btn-tile')
+    expect(button.attributes('disabled')).toBeUndefined()
+    await button.trigger('click')
+    expect(activate).toHaveBeenCalledOnce()
+    await wrapper.setProps({ homeButtons: [{ ...control, pending: true }] })
+    expect(button.text()).toBe(control.label)
+    expect(button.get('.home-tile-label').attributes('aria-hidden')).toBeUndefined()
+    expect(button.attributes('aria-busy')).toBe('true')
+    expect(button.attributes('aria-pressed')).toBe('true')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(button.get('svg').attributes('aria-hidden')).toBe('true')
+    await button.trigger('click')
+    expect(activate).toHaveBeenCalledOnce()
+    await wrapper.setProps({ homeButtons: [control] })
+    expect(button.text()).toBe(control.label)
+    expect(button.attributes('aria-busy')).toBeUndefined()
+    expect(button.attributes('disabled')).toBeUndefined()
+    await button.trigger('click')
+    expect(activate).toHaveBeenCalledTimes(2)
+    expect(wrapper.emitted('send')).toBeUndefined()
+  })
+
   it('hides home section when showHomeSection false', () => {
     const wrapper = mount(SidePanel, {
       props: {
@@ -136,144 +158,128 @@ describe('SidePanel', () => {
     })
     expect(wrapper.text()).not.toContain('Btn')
   })
+})
 
-  it('shows sensors header but collapsed by default', () => {
-    const wrapper = mount(SidePanel, { props: baseProps })
-    expect(wrapper.text()).toContain('sections.sensors')
-    expect(wrapper.text()).not.toContain('23°C')
-  })
-
-  it('expands sensors on header click', async () => {
-    const wrapper = mount(SidePanel, { props: baseProps })
-    const headers = wrapper.findAll('.classic-header')
-    const sensorsHeader = headers.find((h) => h.text().includes('sections.sensors'))
-    await sensorsHeader?.trigger('click')
-    expect(wrapper.text()).toContain('23°C')
-  })
-
-  it('shows covers collapsed, expands on click', async () => {
+describe('core controls without optional connections', () => {
+  it('keeps inverter controls usable while external controls are disconnected', async () => {
     const wrapper = mount(SidePanel, {
       props: {
         ...baseProps,
-        haCovers: [{ entity_id: 'cover.blind1', name: 'Living Room', position: 75 }],
-      },
-    })
-    expect(wrapper.text()).toContain('sections.covers')
-    expect(wrapper.text()).not.toContain('75%')
-    const headers = wrapper.findAll('.classic-header')
-    const coversHeader = headers.find((h) => h.text().includes('sections.covers'))
-    await coversHeader?.trigger('click')
-    expect(wrapper.text()).toContain('75%')
-  })
-
-  it('shows media collapsed, expands on click', async () => {
-    const wrapper = mount(SidePanel, {
-      props: {
-        ...baseProps,
-        haMediaPlayers: [
-          { entity_id: 'media_player.tv', name: 'Living Room TV', state: 'playing' },
+        controlsConnected: false,
+        showHomeSection: true,
+        homeButtons: [
+          { id: 'limit', label: 'Export limit', entity: 'no_feed' },
+          { id: 'lamp', label: 'Lamp', entity: 'switch.lamp' },
         ],
+        buttonStates: { limit: 'on' },
       },
     })
-    expect(wrapper.text()).toContain('sections.media')
-    expect(wrapper.text()).not.toContain('playing')
-    const headers = wrapper.findAll('.classic-header')
-    const mediaHeader = headers.find((h) => h.text().includes('sections.media'))
-    await mediaHeader?.trigger('click')
-    expect(wrapper.text()).toContain('playing')
-  })
-
-  it('shows scenes collapsed, expands on click', async () => {
-    const wrapper = mount(SidePanel, {
-      props: {
-        ...baseProps,
-        haScenes: [{ entity_id: 'scene.movie', name: 'Movie Night' }],
-      },
-    })
-    expect(wrapper.text()).toContain('sections.scenes')
-    expect(wrapper.text()).not.toContain('Movie Night')
-    const headers = wrapper.findAll('.classic-header')
-    const scenesHeader = headers.find((h) => h.text().includes('sections.scenes'))
-    await scenesHeader?.trigger('click')
-    expect(wrapper.text()).toContain('Movie Night')
-  })
-
-  it('shows weather when provided', () => {
-    const wrapper = mount(SidePanel, {
-      props: {
-        ...baseProps,
-        haWeather: {
-          entity_id: 'weather.home',
-          name: 'Home Weather',
-          state: 'sunny',
-          temperature: 22,
-          unit: '°C',
-          forecast: [{ datetime: '2024-01-02', temperature: 24, condition: 'cloudy' }],
-        },
-      },
-    })
-    expect(wrapper.text()).toContain('Home Weather')
-    expect(wrapper.text()).toContain('22°C')
-    expect(wrapper.text()).toContain('sunny')
-  })
-
-  it('hides weather when show_ha_weather false', () => {
-    const wrapper = mount(SidePanel, {
-      props: {
-        ...baseProps,
-        haWeather: {
-          entity_id: 'weather.home',
-          name: 'Home Weather',
-          state: 'sunny',
-          temperature: 22,
-          unit: '°C',
-          forecast: [],
-        },
-        appConfig: { ...(baseProps.appConfig as Record<string, boolean>), show_ha_weather: false },
-      },
-    })
-    expect(wrapper.text()).not.toContain('Home Weather')
+    const buttons = wrapper.findAll('button.classic-btn-tile')
+    expect(buttons[0].attributes('disabled')).toBeUndefined()
+    expect(buttons[1].attributes('disabled')).toBeDefined()
+    await buttons[0].trigger('click')
+    expect(wrapper.emitted('send')).toEqual([['toggle', { entity: 'no_feed' }]])
+    expect(wrapper.text()).not.toContain('status.haStale')
   })
 })
 
-describe('HA offline controls', () => {
-  it('disables HA actions during grace while retaining the last visible values', async () => {
+describe('native IGW values', () => {
+  it('shows valid zero SOC and both independently measured charging powers', () => {
+    const wrapper = mount(SidePanel, { props: { ...baseProps, carSoc: 0 } })
+    expect(wrapper.text()).toContain('0%')
+    expect(wrapper.text()).toContain('sections.ev')
+  })
+
+  it('dispatches pump and valve modes and removes controls when values become unknown', async () => {
+    const wrapper = mount(SidePanel, {
+      props: { ...baseProps, pumpSwitch: true, waterValve: false },
+    })
+    const water = wrapper
+      .findAll('.classic-card')
+      .find((card) => card.text().includes('sections.water'))!
+    await water.findAll('button')[0].trigger('click')
+    expect(wrapper.emitted('send')?.[0]).toEqual(['water_mode', { which: 'pump', mode: 2 }])
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    await water.findAll('button')[1].trigger('click')
+    expect(confirm).toHaveBeenCalledOnce()
+    confirm.mockRestore()
+    expect(wrapper.emitted('send')?.[1]).toEqual(['water_mode', { which: 'valve', mode: 1 }])
+    await wrapper.setProps({ pumpSwitch: null, waterValve: null })
+    expect(water.findAll('button')).toHaveLength(0)
+  })
+})
+
+describe('Home lock control', () => {
+  function lock(state: LockState): DashboardControlView {
+    return {
+      id: 'front-lock',
+      label: 'C100 Plus',
+      entity: '',
+      lockState: state,
+      state: state === 'locked' ? 'on' : state === 'unlocked' ? 'off' : 'unavailable',
+      activate: vi.fn(),
+    }
+  }
+  it.each(['locked', 'unlocked'] as const)(
+    'shows an explicit %s state and toggle semantics',
+    (state) => {
+      const wrapper = mount(SidePanel, {
+        props: {
+          ...baseProps,
+          showHomeSection: true,
+          controlsConnected: true,
+          homeButtons: [lock(state)],
+        },
+      })
+      const button = wrapper.get('button.classic-btn-tile')
+      expect(button.text()).toContain(en.lock[state])
+      expect(button.attributes('aria-label')).toBe(`C100 Plus: ${en.lock[state]}`)
+      expect(button.attributes('aria-pressed')).toBe(state === 'locked' ? 'true' : 'false')
+      expect(button.attributes('disabled')).toBeUndefined()
+    }
+  )
+  it.each(['locking', 'unlocking', 'jammed', 'unknown', 'unavailable'] as const)(
+    'never presents %s as an unlocked actionable lock',
+    async (state) => {
+      const control = lock(state)
+      const wrapper = mount(SidePanel, {
+        props: {
+          ...baseProps,
+          showHomeSection: true,
+          controlsConnected: true,
+          homeButtons: [control],
+        },
+      })
+      const button = wrapper.get('button.classic-btn-tile')
+      expect(button.text()).toContain(en.lock[state])
+      expect(button.attributes('aria-pressed')).toBeUndefined()
+      expect(button.attributes('disabled')).toBeDefined()
+      await button.trigger('click')
+      expect(control.activate).not.toHaveBeenCalled()
+    }
+  )
+  it('keeps the observed lock state and label visible while waiting, then exposes an unconfirmed outcome', async () => {
+    const control = lock('unlocked')
     const wrapper = mount(SidePanel, {
       props: {
         ...baseProps,
-        haConnected: false,
         showHomeSection: true,
-        homeButtons: [
-          { id: 'lamp', label: 'Lamp', entity: 'switch.lamp' },
-          { id: 'only_charging', label: 'Only charging', entity: 'input_boolean.only_charging' },
-        ],
-        buttonStates: { lamp: 'on', only_charging: 'off' },
-        haCovers: [{ entity_id: 'cover.blind', name: 'Blind', position: 50, state: 'open' }],
-        haMediaPlayers: [{ entity_id: 'media_player.tv', name: 'TV', state: 'playing' }],
-        haScenes: [{ entity_id: 'scene.evening', name: 'Evening' }],
+        controlsConnected: true,
+        homeButtons: [{ ...control, pending: true }],
       },
     })
-    for (const key of ['numbers', 'covers', 'media', 'scenes']) {
-      const header = wrapper
-        .findAll('.classic-header')
-        .find((entry) => entry.text().includes(`sections.${key}`))
-      await header?.trigger('click')
-    }
-    expect(wrapper.text()).toContain('status.haStale')
-    expect(wrapper.text()).toContain('50%')
-    for (const slider of wrapper.findAll('input[type="range"]')) {
-      expect(slider.attributes('disabled')).toBeDefined()
-    }
-    const homeButtons = wrapper.findAll('button.classic-btn-tile')
-    expect(homeButtons[0].attributes('disabled')).toBeDefined()
-    expect(homeButtons[1].attributes('disabled')).toBeUndefined()
-    const play = wrapper.findAll('button').find((button) => button.text() === '▶')
-    if (!play) throw new Error('Play control was not rendered')
-    expect(play.attributes('disabled')).toBeDefined()
-    await play.trigger('click')
-    expect(wrapper.emitted('media-control')).toBeUndefined()
-    await wrapper.setProps({ haConnected: true })
-    expect(play.attributes('disabled')).toBeUndefined()
-    wrapper.unmount()
+    const button = wrapper.get('button.classic-btn-tile')
+    expect(button.get('.home-tile-label').classes()).not.toContain('opacity-0')
+    expect(button.text()).toContain('C100 Plus')
+    expect(button.text()).toContain('Unlocked')
+    expect(button.text()).toContain(en.lock.pending)
+    expect(button.attributes('aria-busy')).toBe('true')
+    expect(button.attributes('aria-pressed')).toBe('false')
+    await button.trigger('click')
+    expect(control.activate).not.toHaveBeenCalled()
+    await wrapper.setProps({ homeButtons: [{ ...control, failed: true }] })
+    expect(button.text()).toContain('Not confirmed')
+    expect(button.attributes('aria-label')).toContain(en.lock.unconfirmed)
+    expect(button.attributes('aria-pressed')).toBe('false')
   })
 })

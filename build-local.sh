@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "$0")"
 
 APP_NAME="Inverter Desktop"
 BUNDLE_DIR="src-tauri/target/release/bundle"
@@ -36,11 +37,24 @@ else
 fi
 
 echo ""
-echo "===> Building Tauri application..."
-pnpm run tauri build -- --verbose
+echo "===> Building desktop plugin artifacts..."
+PLUGIN_ARTIFACTS=$(python3 scripts/build-local-plugins.py --print-path)
 
-echo "===> Killing running instances of '${APP_NAME}'..."
-pkill -f "${APP_NAME}" 2>/dev/null && echo "  ✓ Killed" || echo "  (not running)"
+echo ""
+echo "===> Building Tauri application..."
+# This script installs the macOS app directly; disk images are release artifacts.
+pnpm run tauri build --bundles app --verbose
+
+echo ""
+echo "===> Installing ${APP_NAME} to /Applications..."
+APP_BUNDLE="${BUNDLE_DIR}/macos/${APP_NAME}.app"
+if [ -d "$APP_BUNDLE" ]; then
+  python3 scripts/macos_app.py "$APP_BUNDLE"
+  echo "  ✓ Installed to /Applications/${APP_NAME}.app"
+else
+  echo "  ✗ Bundle not found at ${APP_BUNDLE}"
+  exit 1
+fi
 
 BUNDLE_ID="com.alvit.inverter-dashboard"
 echo ""
@@ -49,24 +63,13 @@ rm -rf "$HOME/Library/Caches/${BUNDLE_ID}/WebKit/NetworkCache"
 echo "  ✓ $HOME/Library/Caches/${BUNDLE_ID}/WebKit/NetworkCache"
 
 echo ""
-echo "===> Installing ${APP_NAME} to /Applications..."
-APP_BUNDLE="${BUNDLE_DIR}/macos/${APP_NAME}.app"
-if [ -d "$APP_BUNDLE" ]; then
-  rm -rf "/Applications/${APP_NAME}.app"
-  cp -R "$APP_BUNDLE" "/Applications/${APP_NAME}.app"
-  echo "  ✓ Installed to /Applications/${APP_NAME}.app"
-else
-  echo "  ✗ Bundle not found at ${APP_BUNDLE}"
-  echo "    DMG available at: ${BUNDLE_DIR}/dmg/"
-  exit 1
-fi
+echo "===> Installing the matching local plugin artifacts..."
+python3 scripts/build-local-plugins.py --install --artifacts "$PLUGIN_ARTIFACTS"
 
 echo ""
 echo "========================================"
 echo "  Build complete!"
 echo "  App:  /Applications/${APP_NAME}.app"
-echo "  DMG:  ${BUNDLE_DIR}/dmg/"
 echo "========================================"
 
-open -a "${APP_NAME}"
 date

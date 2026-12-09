@@ -3,30 +3,40 @@
     <section
       id="app"
       aria-label="Inverter dashboard"
-      class="app-shell h-screen flex flex-col p-1.5 gap-1 select-none overflow-hidden"
+      class="app-shell dashboard h-screen flex flex-col p-1.5 gap-1 select-none overflow-hidden"
       @contextmenu.prevent="onContextMenu"
     >
       <!-- Dashboard Header: Compact buttons and theme switcher -->
       <div class="flex items-center justify-between">
         <AppHeader
-          :dryRun="coerceBool(state.dry_run)"
+          :dryRun="coerceBoolean(state.dry_run)"
           :essClass="essClass"
           :essText="essText"
-          :headerToggles="headerToggles"
-          :toggleStates="headerToggleStates"
+          :essMode="state.ess_mode"
+          :essConnected="mqttConnected"
+          :essFresh="
+            isEssModeCommandFresh(state.ess_mode, state.ess_mode_observed_at, telemetryClockMs)
+          "
+          :headerControls="headerControls"
+          :controlStates="headerControlStates"
           :isDark="isDark"
-          :showHeaderToggles="appConfig?.show_header_toggles !== false"
-          :showCameraToggle="showCameraToggle"
-          :cameraEnabled="!!appConfig?.camera_enabled"
+          :showHeaderToggles="visibleSections.show_header_toggles"
           @send="send"
           @toggle-theme="toggleTheme"
-          @toggle-camera="toggleCamera"
-        />
+          @open-config="openConfig"
+        >
+          <template #actions><DashboardFeatureActions @error="showError" /></template>
+        </AppHeader>
       </div>
 
       <!-- Dashboard Content: Grid and Panels -->
-      <div class="flex-1 overflow-y-auto pr-0.5 flex flex-col gap-1.5 scrollbar-hide min-h-0">
-        <DailyStats v-if="appConfig?.show_daily_stats !== false" />
+      <div
+        class="dashboard-content flex-1 overflow-y-auto pr-0.5 flex flex-col gap-1.5 scrollbar-hide min-h-0"
+      >
+        <DailyStats
+          v-if="visibleSections.show_daily_stats"
+          :tariff-scope="tariffScope(appConfig)"
+        />
 
         <NotificationBanner />
 
@@ -34,6 +44,16 @@
           :gt="state.gt"
           :g1="state.g1"
           :g2="state.g2"
+          :gridL1Available="state.grid_l1_available"
+          :gridL2Available="state.grid_l2_available"
+          :gridBackup="state.grid_backup"
+          :gridUsingBackup="state.grid_using_backup"
+          :gridBackupObservedAt="state.grid_backup_observed_at"
+          :gridControl="{
+            valid: state.grid_control_valid,
+            reason: state.grid_control_reason,
+            source: state.grid_control_source,
+          }"
           :tt="state.tt"
           :t1="state.t1"
           :t2="state.t2"
@@ -48,14 +68,13 @@
           :inverterState="state.inverter_state"
         />
 
-        <div class="grid grid-cols-1 md:grid-cols-12 gap-1.5 md:auto-rows-fr">
-          <div class="md:col-span-8 h-[280px] md:h-auto md:min-h-[280px]">
+        <div class="dashboard-panels grid grid-cols-1 md:grid-cols-12 gap-1.5 md:auto-rows-fr">
+          <div class="dashboard-chart md:col-span-8 h-[280px] md:h-auto md:min-h-[280px]">
             <ChartPanel :chartOption="chartOption" />
           </div>
-          <div class="md:col-span-4">
+          <div class="dashboard-side md:col-span-4">
             <SidePanel
-              :features="state.features"
-              :showEv="appConfig?.show_ev !== false"
+              :showEv="visibleSections.show_ev"
               :evSectionVisible="evSectionVisible"
               :carSoc="evSoc"
               :carChargingPower="evChargingKw != null ? evChargingKw * 1000 : null"
@@ -66,63 +85,41 @@
               :waterLevel="waterLevel"
               :waterPumpMode="waterPumpMode"
               :waterValveMode="waterValveMode"
-              :washerActive="washerActive"
-              :washerRemainingTime="washerRemainingTime"
-              :dryerActive="dryerActive"
-              :dryerRemainingTime="dryerRemainingTime"
-              :washerStartEntity="washerStartEntity"
-              :washerPauseEntity="washerPauseEntity"
-              :dryerStartEntity="dryerStartEntity"
-              :dryerPauseEntity="dryerPauseEntity"
-              :dishwasherActive="dishwasherActive"
-              :dishwasherRemainingTime="dishwasherRemainingTime"
               :homeButtons="homeButtons"
-              :buttonStates="buttonStates"
-              :haConnected="haConnected"
-              :haSensors="haSensors"
-              :haNumbers="haNumbers"
-              :haCovers="haCovers"
-              :haMediaPlayers="haMediaPlayers"
-              :haScenes="haScenes"
-              :haWeather="haWeather"
-              :showWasher="appConfig?.show_washer !== false"
-              :showDryer="appConfig?.show_dryer !== false"
-              :showDishwasher="appConfig?.show_dishwasher !== false"
-              :showHomeSection="appConfig?.show_home_section !== false"
-              :appConfig="appConfig"
+              :buttonStates="homeButtonStates"
+              :controlsConnected="controlsConnected"
+              :getControlLabel="features.getControlLabel"
+              :getControlIcon="features.getControlIcon"
+              :showHomeSection="visibleSections.show_home_section"
               @send="send"
-              @number-set="onNumberSet"
-              @cover-position="onCoverPosition"
-              @media-control="onMediaControl"
-              @scene-activate="onSceneActivate"
-            />
+            >
+              <DashboardFeaturePanels @send="send" />
+            </SidePanel>
           </div>
         </div>
 
         <BatterySolarPanel
-          v-if="appConfig?.show_batteries !== false || appConfig?.show_solar_production !== false"
+          v-if="visibleSections.show_batteries || visibleSections.show_solar_production"
           :batteries="batteries"
           :solarSources="solarSources"
-          :showBatteries="appConfig?.show_batteries !== false"
-          :showSolar="appConfig?.show_solar_production !== false"
+          :showBatteries="visibleSections.show_batteries"
+          :showSolar="visibleSections.show_solar_production"
         />
 
-        <LoadsTable v-if="appConfig?.show_active_loads !== false" :loads="acloads" />
+        <LoadsTable v-if="visibleSections.show_active_loads" :loads="acloads" />
       </div>
 
       <!-- Bottom Status Bar: Classic dot layout -->
       <StatusBar
-        :haEnabled="haEnabled"
-        :haConnected="haConnected"
         :mqttConnected="mqttConnected"
         :dataSource="dataSource"
-        :haMqttConnected="haMqttConnected"
         :uptime="state.uptime"
         :appVersion="appVersion"
         :stateVersion="state.version"
-      />
-
-      <ConsoleLog v-if="appConfig?.show_console !== false" :lines="state.console || []" />
+      >
+        <template #leading><DashboardFeatureStatus /></template>
+        <template #connections><DashboardConnectionStatus /></template>
+      </StatusBar>
 
       <ContextMenu
         :show="contextMenu.show"
@@ -148,17 +145,19 @@
 </template>
 
 <script setup lang="ts">
+import { isEssModeCommandFresh } from './essMode'
 import { useReleaseVersion } from './composables/useReleaseVersion'
 import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { listen, type Event, type UnlistenFn } from '@tauri-apps/api/event'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import AppHeader from './components/AppHeader.vue'
+import { telemetryClockMs } from './composables/useInverterState'
 import SetupWizard from './components/SetupWizard.vue'
 import BatterySolarPanel from './components/BatterySolarPanel.vue'
 import ChartPanel from './components/ChartPanel.vue'
-import ConsoleLog from './components/ConsoleLog.vue'
 import ContextMenu from './components/ContextMenu.vue'
 import DailyStats from './components/DailyStats.vue'
+import { tariffScope } from './tariffs/scope'
 import ErrorBoundary from './components/ErrorBoundary.vue'
 import LoadsTable from './components/LoadsTable.vue'
 import NotificationBanner from './components/NotificationBanner.vue'
@@ -168,57 +167,42 @@ import StatusBar from './components/StatusBar.vue'
 import { checkForUpdates } from './composables/useAutoUpdate'
 import { addHistoryPoint, useChart } from './composables/useChart'
 import { notify, useConnection } from './composables/useConnection'
-import { useHA } from './composables/useHA'
+import {
+  useDashboardFeatures,
+  DashboardFeaturePanels,
+  DashboardFeatureActions,
+  DashboardFeatureStatus,
+  DashboardConnectionStatus,
+} from '@features'
+import { sendControlAction, useDashboardControls } from './composables/useDashboardControls'
+import { useInverterVisibility } from './composables/useInverterVisibility'
 import { useMQTTState } from './composables/useMQTTState'
 import { initSystemNotifications } from './composables/useSystemNotifications'
 import { useTheme } from './composables/useTheme'
-import { isHaCameraMqttConfigured } from './connectionPolicy'
-import { getAppConfig, needsSetup } from './config'
+import { getAppConfig, needsSetup, sectionVisibility } from './config'
 import type { AppConfig } from './config'
 import { logger } from './logger'
+import { coerceBoolean } from './utils'
 
 const {
   state,
   mqttConnected,
   dataSource,
-  haMqttConnected,
   appConfig,
   connectMqtt,
   ensureNotificationPermission,
-  toggleCameraMotion,
   cleanup: cleanupConnection,
 } = useConnection()
-const {
-  haEnabled,
-  haConnected,
-  haEntityStates,
-  haEntityAttributes,
-  homeButtons,
-  buttonStates,
-  headerToggles,
-  headerToggleStates,
-  haSensors,
-  haNumbers,
-  haCovers,
-  haMediaPlayers,
-  haScenes,
-  haWeather,
-  washerActive,
-  washerRemainingTime,
-  dryerActive,
-  dryerRemainingTime,
-  washerStartEntity,
-  washerPauseEntity,
-  dryerStartEntity,
-  dryerPauseEntity,
-  dishwasherActive,
-  dishwasherRemainingTime,
-  coerceBool,
-  initHa,
-  sendHaOrMqtt,
-  cleanupHa,
-  setWindowHidden,
-} = useHA()
+const visibleSections = computed(() => sectionVisibility(appConfig.value))
+const features = useDashboardFeatures()
+const { controlsConnected } = features
+const coreControls = useDashboardControls(features.getControlState, features.allowHomeControls)
+const { headerControlStates, homeButtonStates } = coreControls
+const headerControls = computed(() =>
+  features.mergeControls('header', coreControls.headerControls.value)
+)
+const homeButtons = computed(() => features.mergeControls('home', coreControls.homeButtons.value))
+const { setInverterWindowHidden, cleanupInverterVisibility } = useInverterVisibility()
 const {
   waterLevel,
   pumpSwitchState,
@@ -233,16 +217,6 @@ const {
   acloads,
 } = useMQTTState()
 const { isDark, toggleTheme } = useTheme()
-const showCameraToggle = computed(() => isHaCameraMqttConfigured(appConfig.value))
-
-async function toggleCamera() {
-  try {
-    await toggleCameraMotion()
-  } catch (e) {
-    logger.error('Failed to toggle camera motion:', e)
-    showError(`Failed to toggle camera: ${e?.toString() || e}`)
-  }
-}
 const { chartOption, forceUpdateChart, setChartPaused } = useChart(isDark)
 const isWindowHidden = ref(false)
 
@@ -251,8 +225,21 @@ const contextMenu = ref({ show: false, x: 0, y: 0 })
 const showSetupWizard = ref(false)
 const message = ref('')
 const messageType = ref<'success' | 'error'>('success')
-let unlistenConfig: (() => void) | null = null
-let unlistenWindowEvents: (() => void) | null = null
+const unlisteners: UnlistenFn[] = []
+let disposed = false
+let configRevision = 0
+
+async function listenWhileMounted<T>(name: string, callback: (event: Event<T>) => void) {
+  const unlisten = await listen<T>(name, (event) => {
+    if (!disposed) callback(event)
+  })
+  if (disposed) {
+    unlisten()
+    return false
+  }
+  unlisteners.push(unlisten)
+  return true
+}
 
 function clearMessage() {
   message.value = ''
@@ -264,10 +251,11 @@ function showError(msg: string) {
   setTimeout(clearMessage, 3000)
 }
 async function handleSetupComplete(cfg: AppConfig) {
+  if (disposed) return
   showSetupWizard.value = false
   appConfig.value = cfg
   await connectMqtt()
-  await initHa()
+  if (!disposed) await features.init()
 }
 
 function onContextMenu(e: MouseEvent) {
@@ -290,27 +278,11 @@ async function openConfig() {
 
 async function send(action: string, payload: Record<string, unknown> = {}) {
   try {
-    await sendHaOrMqtt(action, payload)
+    await sendControlAction(action, payload)
   } catch (e) {
     logger.error('Action failed:', action, payload, e)
     showError(`Failed: ${e?.toString() || e}`)
   }
-}
-
-async function onNumberSet(entityId: string, value: number) {
-  await send('number_set', { entity: entityId, value })
-}
-
-async function onCoverPosition(entityId: string, position: number) {
-  await send('set_cover_position', { entity: entityId, position })
-}
-
-async function onMediaControl(entityId: string, action: string) {
-  await send('media_player', { entity: entityId, mp_action: action })
-}
-
-async function onSceneActivate(entityId: string) {
-  await send('scene_activate', { entity: entityId })
 }
 
 const isInverterOff = computed(() => {
@@ -321,8 +293,9 @@ const isInverterOff = computed(() => {
 })
 
 const essClass = computed(() => {
-  if (isInverterOff.value) return 'off'
   const m = state.value.ess_mode
+  if (m?.selection_supported) return m.vebus_mode === 3 ? 'on' : 'off'
+  if (isInverterOff.value) return 'off'
   if (!m) return 'off'
   if (m.mode_name === 'Off' || m.mode_name === 'Charger only') return 'off'
   return 'on'
@@ -432,80 +405,90 @@ watch(
 watch(
   () => state.value,
   (newState) => {
-    if (isWindowHidden.value) return
+    if (isWindowHidden.value || newState.cached_snapshot) return
     if (newState.gt !== undefined) addHistoryPoint(newState)
   },
   { deep: false }
 )
 
+function prepareStartupConnection(config: AppConfig | null, startupRevision: number): boolean {
+  if (startupRevision !== configRevision) return false
+  showSetupWizard.value = needsSetup(config)
+  return !showSetupWizard.value
+}
+
 onMounted(async () => {
+  // Settings can be saved while the initial permission/config/MQTT probe awaits.
+  // Subscribe first so useConnection can cancel that older startup session.
+  if (
+    !(await listenWhileMounted<{ color_scheme?: string }>('config-saved', async (event) => {
+      configRevision += 1
+      const scheme = event.payload.color_scheme
+      if (scheme) {
+        isDark.value = scheme !== 'light'
+        document.documentElement.classList.toggle('dark', isDark.value)
+        localStorage.setItem('theme', scheme)
+      }
+      await connectMqtt()
+    }))
+  )
+    return
+  const startupRevision = configRevision
   await ensureNotificationPermission()
-  notify('Inverter Desktop', 'App started')
+  if (disposed) return
+  // Startup notice is best effort; notify() already reports failures internally.
+  void notify('Inverter Desktop', 'App started')
 
   // Load configuration first to check auth status
   let cfg = appConfig.value
   if (!cfg) {
     try {
       cfg = await getAppConfig()
-      appConfig.value = cfg
+      if (disposed) return
+      if (startupRevision === configRevision) appConfig.value = cfg
     } catch (e) {
       logger.warn('Failed to load config for auth check:', e)
     }
   }
 
-  // First-run setup before connecting
-  if (needsSetup(cfg)) {
-    showSetupWizard.value = true
-  }
+  if (disposed) return
+  // A save already started the newer session; an older config read must not
+  // supersede it or reopen first-run setup after that save completed setup.
+  if (prepareStartupConnection(cfg, startupRevision)) await connectMqtt()
 
-  // Defer MQTT/HA until setup wizard completes
-  if (!showSetupWizard.value) {
-    await connectMqtt()
-    await initHa()
-  }
-  initSystemNotifications(
-    haEntityStates,
-    haEntityAttributes,
-    evChargingKw,
-    waterValveState,
-    pumpSwitchState
-  )
+  if (disposed) return
+  if (!showSetupWizard.value) await features.init()
+  if (disposed) return
+  initSystemNotifications(evChargingKw, waterValveState, pumpSwitchState)
 
   document.addEventListener('click', onDocumentClick)
 
-  unlistenConfig = await listen<{ color_scheme?: string }>('config-saved', async (event) => {
-    const scheme = event.payload.color_scheme
-    if (scheme) {
-      isDark.value = scheme !== 'light'
-      document.documentElement.classList.toggle('dark', isDark.value)
-      localStorage.setItem('theme', scheme)
-    }
-    await connectMqtt()
-  })
-
   // Pause updates and charts when window is minimized/closed to tray
-  const unlistenHidden = await listen('window-hidden', () => {
-    isWindowHidden.value = true
-    setChartPaused(true)
-    setWindowHidden(true)
-  })
-  const unlistenShown = await listen('window-shown', () => {
+  if (
+    !(await listenWhileMounted('window-hidden', () => {
+      isWindowHidden.value = true
+      setChartPaused(true)
+      void setInverterWindowHidden(true)
+      void features.setWindowHidden(true)
+    }))
+  )
+    return
+  await listenWhileMounted('window-shown', () => {
     isWindowHidden.value = false
     setChartPaused(false)
-    setWindowHidden(false)
+    void setInverterWindowHidden(false)
+    void features.setWindowHidden(false)
   })
-
-  unlistenWindowEvents = () => {
-    unlistenHidden()
-    unlistenShown()
-  }
 })
 
 onUnmounted(() => {
+  disposed = true
   document.removeEventListener('click', onDocumentClick)
   cleanupConnection()
-  cleanupHa()
-  if (unlistenConfig) unlistenConfig()
-  if (unlistenWindowEvents) unlistenWindowEvents()
+  features.cleanup()
+  cleanupInverterVisibility()
+  unlisteners.forEach((unlisten) => {
+    unlisten()
+  })
 })
 </script>

@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "plugin_id": "inverter-desktop.frigate",
+  "version": "0.4.1",
+  "host_api": "^1.8",
+  "target": "TARGET",
+  "entrypoint": "bin/inverter-frigate-worker",
+  "permissions": [
+    "dashboard_contributions",
+    "plugin_configuration",
+    "network_mqtt",
+    "desktop_notifications",
+    "http_video"
+  ],
+  "http_video": {
+    "base_url_setting": "frigate_base_url",
+    "live_preview": {
+      "query": "fps=2&height=360",
+      "max_duration_seconds": 15
+    }
+  },
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["mqtt_host"],
+    "properties": {
+      "excluded_cameras": {
+        "type": "string",
+        "title": "Excluded cameras",
+        "description": "Exact camera IDs whose motion notifications, live previews and completed clips are ignored by this plugin. Recording and detection on the Frigate server are unchanged. Leave empty to include every camera.",
+        "maxLength": 8192,
+        "default": "[]",
+        "x-editor": {
+          "kind": "json",
+          "schema": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "title": "Camera ID",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "maxItems": 32
+          }
+        }
+      },
+      "mqtt_host": {
+        "type": "string",
+        "title": "MQTT broker host",
+        "description": "Hostname or IP address of the broker used by Frigate.",
+        "minLength": 1,
+        "maxLength": 253
+      },
+      "mqtt_port": {
+        "type": "integer",
+        "title": "MQTT broker port",
+        "minimum": 1,
+        "maximum": 65535,
+        "default": 1883
+      },
+      "mqtt_tls": {
+        "type": "boolean",
+        "title": "Use TLS",
+        "description": "Require a server certificate trusted by the worker's TLS roots.",
+        "default": false
+      },
+      "mqtt_topic": {
+        "type": "string",
+        "title": "Frigate events topic",
+        "description": "One exact topic; MQTT wildcard subscriptions are not supported.",
+        "minLength": 1,
+        "maxLength": 256,
+        "default": "frigate/events"
+      },
+      "frigate_base_url": {
+        "type": "string",
+        "title": "Frigate HTTP address",
+        "description": "Optional direct HTTP(S) address for a 15-second live preview on motion, including any port or path prefix. Leave blank for notifications only. Credentials, queries and fragments are not supported.",
+        "maxLength": 2048
+      },
+      "mqtt_username": {
+        "type": "string",
+        "title": "MQTT username",
+        "writeOnly": true,
+        "maxLength": 1024
+      },
+      "mqtt_password": {
+        "type": "string",
+        "title": "MQTT password",
+        "writeOnly": true,
+        "maxLength": 1024
+      }
+    }
+  },
+  "inventory": [],
+  "signature": null,
+  "group": {
+    "id": "cameras",
+    "title": "Cameras",
+    "icon": "camera"
+  }
+}

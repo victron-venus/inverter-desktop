@@ -40,13 +40,20 @@ export function formatDuration(s: number | undefined): string {
   return m + ':' + String(sec).padStart(2, '0')
 }
 
+/** An absent/invalid source time is unknown, not the time we received a replay. */
+export function notificationTimestampMs(tsString: string | undefined): number | null {
+  const timestamp = tsString ? Date.parse(tsString) : Number.NaN
+  return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : null
+}
+
 /** Relative age matching Victron GUIv2 style (e.g. "10h 16m ago"). */
-export function formatTimestamp(tsString: string | undefined): string {
-  if (!tsString) return ''
-  const timestamp = new Date(tsString)
-  if (Number.isNaN(timestamp.getTime())) return ''
-  const diffMs = Date.now() - timestamp.getTime()
-  if (diffMs < 0) return 'just now'
+export function formatTimestamp(tsString: string | undefined, now = Date.now()): string {
+  const ms = notificationTimestampMs(tsString)
+  if (ms === null) return ''
+  const timestamp = new Date(ms)
+  const diffMs = now - ms
+  // Clock skew must not turn a future source timestamp into a new event.
+  if (diffMs < 0) return timestamp.toLocaleString(undefined, { timeZoneName: 'short' })
   const diffSec = Math.floor(diffMs / 1000)
   if (diffSec < 60) return 'just now'
   const diffMin = Math.floor(diffSec / 60)
@@ -69,60 +76,14 @@ export function formatTimestamp(tsString: string | undefined): string {
     .replace(',', '')
 }
 
-/** Inverter-control flags owned by inverter-control on Cerbo MQTT. */
-export const INVERTER_CONTROL_FLAGS = [
-  'only_charging',
-  'no_feed',
-  'house_support',
-  'charge_battery',
-  'do_not_supply_charger',
-  'set_limit_to_ev_charger',
-  'minimize_charging',
-] as const
-
-/** Bare key (`only_charging`) or HA-style id (`input_boolean.only_charging`). */
-export function inverterControlFlagKey(entityOrId: string): string | null {
-  const raw = (entityOrId || '').trim()
-  if (!raw) return null
-  const key = raw.includes('.') ? (raw.split('.').pop() as string) : raw
-  return (INVERTER_CONTROL_FLAGS as readonly string[]).includes(key) ? key : null
-}
-
-export function isInverterControlFlag(entityOrId: string): boolean {
-  return inverterControlFlagKey(entityOrId) !== null
-}
-
-/** True when HA reports the entity exists but has no usable state. */
-export function isHaUnavailableState(state: string | null | undefined): boolean {
-  if (state === undefined || state === null) return false
-  const lower = String(state).trim().toLowerCase()
-  return !lower || lower === 'unavailable' || lower === 'unknown'
-}
-
-/** Map raw HA entity state to on / off / unavailable for toggles & home tiles. */
-export function normalizeHaToggleState(raw: string): 'on' | 'off' | 'unavailable' {
-  const lower = String(raw).trim().toLowerCase()
-  if (!lower || lower === 'unavailable' || lower === 'unknown') return 'unavailable'
-  // Covers / locks often use open/closed rather than on/off.
-  if (lower === 'on' || lower === 'open' || lower === 'opening' || lower === 'unlocked') return 'on'
-  return 'off'
-}
-
-/** Header-toggle display: the 7 control flags always use MQTT `booleans`. */
-export function resolveHeaderToggleState(
-  toggle: { id: string; entity: string },
-  haEntityStates: Record<string, string>,
-  haEnabled: boolean,
-  mqttBooleans: Record<string, unknown>
-): 'on' | 'off' | 'unavailable' {
-  const controlFlag = isInverterControlFlag(toggle.entity) || isInverterControlFlag(toggle.id)
-  if (!controlFlag && haEnabled && haEntityStates[toggle.entity] !== undefined) {
-    return normalizeHaToggleState(haEntityStates[toggle.entity])
-  }
-  const entityKey = toggle.entity.split('.').pop() || toggle.id
-  const rawVal = mqttBooleans[toggle.id] ?? mqttBooleans[entityKey] ?? mqttBooleans[toggle.entity]
-  let val: unknown = rawVal
-  if (typeof val === 'string') val = val === 'true' || val === '1'
-  else if (typeof val === 'number') val = val !== 0
-  return val ? 'on' : 'off'
+/** Normalize boolean-like transport values without interpreting "false" as true. */
+export function coerceBoolean(value: unknown): boolean {
+  return (
+    value === true ||
+    value === 1 ||
+    value === 'true' ||
+    value === '1' ||
+    value === 'on' ||
+    value === 'online'
+  )
 }
