@@ -279,6 +279,15 @@ async fn cancellable<T>(
     }
 }
 
+#[tokio::test]
+#[ignore = "requires Python/OpenSSL disposable TLS oracle"]
+async fn tls_key_policy_video_transfer() {
+    crate::tls_policy_tests::matrix("video-transfer", || {
+        VideoTransfer::client_builder(&TransferPolicy::default())
+    })
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,13 +311,4 @@ mod tests {
             [1, 2, 3, 4, 5, 5, 5]
         );
     }
-}
-
-#[tokio::test]
-#[ignore = "requires Python/OpenSSL disposable TLS oracle"]
-async fn tls_key_policy_video_transfer() {
-    crate::tls_policy_tests::matrix("video-transfer", || {
-        VideoTransfer::client_builder(&TransferPolicy::default())
-    })
-    .await;
 }
