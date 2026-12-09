@@ -39,14 +39,15 @@ function closeSettings() {
   }
 }
 
+async function register(event: string, callback: () => void) {
+  const unlisten = await listen(event, callback)
+  if (disposed) unlisten()
+  else unlisteners.push(unlisten)
+}
+
 onMounted(async () => {
   globalThis.addEventListener('popstate', syncPage)
   globalThis.addEventListener('hashchange', syncPage)
-  async function register(event: string, callback: () => void) {
-    const unlisten = await listen(event, callback)
-    if (disposed) unlisten()
-    else unlisteners.push(unlisten)
-  }
   try {
     await register('mobile-open-settings', openSettings)
     await register('mobile-close-settings', closeSettings)
