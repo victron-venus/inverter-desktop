@@ -271,6 +271,239 @@ fn action_reference(id: &str, label: &str, items: &[Value]) -> Option<Value> {
         .then(|| json!({"id":id,"label":label}))
 }
 
+fn control_state(raw_state: Option<&str>, is_lock: bool, connected: bool) -> &'static str {
+    if !connected {
+        return "unavailable";
+    }
+    if is_lock {
+        return match raw_state {
+            Some("locked") => "on",
+            Some("unlocked") => "off",
+            _ => "unavailable",
+        };
+    }
+    match raw_state
+        .map(|state| state.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("on" | "open" | "opening" | "unlocked") => "on",
+        Some("" | "unknown" | "unavailable") | None => "unavailable",
+        _ => "off",
+    }
+}
+
+fn lock_state(raw_state: Option<&str>, connected: bool) -> &str {
+    if !connected {
+        return "unavailable";
+    }
+    raw_state
+        .filter(|value| {
+            matches!(
+                *value,
+                "locked"
+                    | "unlocked"
+                    | "locking"
+                    | "unlocking"
+                    | "jammed"
+                    | "unknown"
+                    | "unavailable"
+            )
+        })
+        .unwrap_or("unknown")
+}
+
+fn primary_action(
+    primary: &[ConfiguredAction],
+    control: &Control,
+    raw_state: Option<&str>,
+    connected: bool,
+    items: &[Value],
+) -> Option<Value> {
+    primary
+        .iter()
+        .find(|action| {
+            action.entity == control.entity
+                && action
+                    .operation
+                    .required_lock_state()
+                    .is_none_or(|required| raw_state == Some(required))
+        })
+        // Unknown is a display state, not action authority. Legacy header/Home
+        // controls remained clickable; the current published grant decides
+        // whether a button, scene or fresh-read toggle is still permitted.
+        .filter(|_| connected)
+        .and_then(|action| action_reference(&action.id, "", items))
+}
+
+fn control_item(
+    control: &Control,
+    row: Option<&Row<'_>>,
+    connected: bool,
+    primary: &[ConfiguredAction],
+    items: &[Value],
+) -> Value {
+    let raw_state = row
+        .and_then(|row| row.observation)
+        .map(|observation| observation.state.as_str());
+    let is_lock = control.entity.starts_with("lock.");
+    let state = control_state(raw_state, is_lock, connected);
+    let mut item = json!({"kind":"control","id":control.id,"surface":control.surface,"order":control.order,
+        "title":control.label,"icon":control.icon,"state":state});
+    if is_lock {
+        item["lock_state"] = json!(lock_state(raw_state, connected));
+        if let Some(row) = row {
+            item["state_id"] = row.item["id"].clone();
+        }
+    }
+    if let Some(action) = primary_action(primary, control, raw_state, connected, items) {
+        item["action"] = action["id"].clone();
+    }
+    item
+}
+
+fn entity_domain(entity: &str) -> &str {
+    entity.split_once('.').map_or("", |(domain, _)| domain)
+}
+
+fn group_row(row: &Row<'_>, actions: &[ConfiguredAction], items: &[Value]) -> Value {
+    let refs: Vec<_> = actions
+        .iter()
+        .filter(|action| action.entity == row.entity && !action.id.starts_with("ha-primary-"))
+        .filter_map(|action| action_reference(&action.id, action.operation.label().trim(), items))
+        .collect();
+    let mut value = json!({"id":row.item["id"],"title":row.item["title"],"value":row.item["id"],"actions":refs});
+    if let Some(input) = items
+        .iter()
+        .find(|item| item["kind"] == "number_input" && item["state_id"] == row.item["id"])
+    {
+        value["input"] = input["id"].clone();
+    }
+    value
+}
+
+fn group_rows(
+    rows: &[Row<'_>],
+    actions: &[ConfiguredAction],
+    items: &[Value],
+    section: &str,
+    domains: &[&str],
+) -> Vec<Value> {
+    rows.iter()
+        .filter(|row| domains.contains(&entity_domain(row.entity)))
+        .filter(|row| section == "covers" || row.observation.is_some_and(Observation::available))
+        .map(|row| group_row(row, actions, items))
+        .collect()
+}
+
+struct Appliance<'a> {
+    role: &'a str,
+    title: &'a str,
+    icon: &'a str,
+    source: &'a str,
+}
+
+fn appliance_active(role: &str, observation: Option<&Observation>, connected: bool) -> bool {
+    connected
+        && observation.is_some_and(|observation| {
+            if role == "dishwasher" {
+                matches!(
+                    observation.state.trim().to_ascii_lowercase().as_str(),
+                    "on" | "running"
+                )
+            } else {
+                observation
+                    .remaining()
+                    .is_some_and(|text| text.bytes().any(|byte| matches!(byte, b'1'..=b'9')))
+            }
+        })
+}
+
+fn appliance_text<'a>(
+    role: &str,
+    rows: &'a [Row<'a>],
+    profiles: &'a config::ApplianceProfiles,
+    observation: Option<&'a Observation>,
+) -> &'a str {
+    let remaining = if role == "dishwasher" {
+        profiles
+            .dishwasher
+            .as_ref()
+            .and_then(|profile| profile.duration_entity.as_deref())
+            .and_then(|name| rows.iter().find(|row| row.entity == name))
+            .and_then(|row| row.observation)
+            .and_then(Observation::remaining)
+    } else {
+        observation.and_then(Observation::remaining)
+    };
+    remaining.unwrap_or("")
+}
+
+fn appliance_refs(
+    layout: &Layout,
+    primary: &[ConfiguredAction],
+    items: &[Value],
+    role: &str,
+) -> Vec<Value> {
+    let mut refs = Vec::new();
+    for (suffix, label) in [("start", "Start"), ("pause", "Pause")] {
+        let Some(target) = layout.appliances.get(&format!("{role}_{suffix}")) else {
+            continue;
+        };
+        let Some(action) = primary
+            .iter()
+            .find(|action| &action.entity == target)
+            .and_then(|action| action_reference(&action.id, label, items))
+        else {
+            continue;
+        };
+        refs.push(action);
+    }
+    refs
+}
+
+fn appliance_summary(
+    layout: &Layout,
+    rows: &[Row<'_>],
+    items: &[Value],
+    profiles: &config::ApplianceProfiles,
+    primary: &[ConfiguredAction],
+    connected: bool,
+    appliance: Appliance<'_>,
+) -> Value {
+    let Appliance {
+        role,
+        title,
+        icon,
+        source,
+    } = appliance;
+    let observation = rows
+        .iter()
+        .find(|row| row.entity == source)
+        .and_then(|row| row.observation);
+    let active = appliance_active(role, observation, connected);
+    let text = appliance_text(role, rows, profiles, observation);
+    let refs = appliance_refs(layout, primary, items, role);
+    json!({"kind":"summary","id":format!("ha-{role}"),"surface":"sidebar","order":60,
+        "title":title,"icon":icon,"active":active,"visible":layout.shown(role)&&active,"text":text,"actions":refs})
+}
+
+fn weather_item(rows: &[Row<'_>]) -> Option<Value> {
+    let row = rows.iter().find(|row| {
+        row.observation
+            .is_some_and(|observation| observation.available() && observation.weather.is_some())
+    })?;
+    let mut weather = row
+        .observation
+        .and_then(|observation| observation.weather.clone())
+        .expect("selected weather");
+    weather["kind"] = json!("weather");
+    weather["id"] = json!("ha-weather");
+    weather["surface"] = json!("sidebar");
+    weather["order"] = json!(10);
+    weather["title"] = row.item["title"].clone();
+    Some(weather)
+}
+
 pub(crate) fn project(
     layout: &Layout,
     rows: &[Row<'_>],
@@ -285,70 +518,7 @@ pub(crate) fn project(
     let primary = layout.actions();
     for control in &layout.controls {
         let row = rows.iter().find(|row| row.entity == control.entity);
-        let raw_state = row
-            .and_then(|row| row.observation)
-            .map(|observation| observation.state.as_str());
-        let is_lock = control.entity.starts_with("lock.");
-        let state = raw_state.map(|state| state.trim().to_ascii_lowercase());
-        let state = if !connected {
-            "unavailable"
-        } else if is_lock {
-            match raw_state {
-                Some("locked") => "on",
-                Some("unlocked") => "off",
-                _ => "unavailable",
-            }
-        } else {
-            match state.as_deref() {
-                Some("on" | "open" | "opening" | "unlocked") => "on",
-                Some("" | "unknown" | "unavailable") | None => "unavailable",
-                _ => "off",
-            }
-        };
-        let mut item = json!({"kind":"control","id":control.id,"surface":control.surface,"order":control.order,
-            "title":control.label,"icon":control.icon,"state":state});
-        if is_lock {
-            let lock_state = if !connected {
-                "unavailable"
-            } else {
-                raw_state
-                    .filter(|value| {
-                        matches!(
-                            *value,
-                            "locked"
-                                | "unlocked"
-                                | "locking"
-                                | "unlocking"
-                                | "jammed"
-                                | "unknown"
-                                | "unavailable"
-                        )
-                    })
-                    .unwrap_or("unknown")
-            };
-            item["lock_state"] = json!(lock_state);
-            if let Some(row) = row {
-                item["state_id"] = row.item["id"].clone();
-            }
-        }
-        if let Some(action) = primary
-            .iter()
-            .find(|action| {
-                action.entity == control.entity
-                    && action
-                        .operation
-                        .required_lock_state()
-                        .is_none_or(|required| raw_state == Some(required))
-            })
-            // Unknown is a display state, not action authority. Legacy header/Home
-            // controls remained clickable; the current published grant decides
-            // whether a button, scene or fresh-read toggle is still permitted.
-            .filter(|_| connected)
-            .and_then(|action| action_reference(&action.id, "", items))
-        {
-            item["action"] = action["id"].clone();
-        }
-        output.push(item);
+        output.push(control_item(control, row, connected, &primary, items));
     }
     for (section, title, icon, order, domains) in [
         (
@@ -366,17 +536,7 @@ pub(crate) fn project(
         if !layout.shown(section) {
             continue;
         }
-        let group_rows: Vec<_> = rows.iter().filter(|row| domains.contains(&row.entity.split_once('.').map_or("", |(domain, _)| domain)))
-            .filter(|row| section == "covers" || row.observation.is_some_and(Observation::available))
-            .map(|row| {
-                let refs: Vec<_> = actions.iter().filter(|action| action.entity == row.entity && !action.id.starts_with("ha-primary-"))
-                    .filter_map(|action| action_reference(&action.id, action.operation.label().trim(), items)).collect();
-                let mut value = json!({"id":row.item["id"],"title":row.item["title"],"value":row.item["id"],"actions":refs});
-                if let Some(input) = items.iter().find(|item| item["kind"] == "number_input" && item["state_id"] == row.item["id"]) {
-                    value["input"] = input["id"].clone();
-                }
-                value
-            }).collect();
+        let group_rows = group_rows(rows, actions, items, section, domains);
         if !group_rows.is_empty() {
             output.push(json!({"kind":"group","id":format!("ha-{section}"),"surface":"sidebar","order":order,
             "title":title,"icon":icon,"collapsed":true,"rows":group_rows}));
@@ -408,64 +568,23 @@ pub(crate) fn project(
         let Some(source) = source else {
             continue;
         };
-        let observation = rows
-            .iter()
-            .find(|row| row.entity == source)
-            .and_then(|row| row.observation);
-        let active = connected
-            && observation.is_some_and(|observation| {
-                if role == "dishwasher" {
-                    matches!(
-                        observation.state.trim().to_ascii_lowercase().as_str(),
-                        "on" | "running"
-                    )
-                } else {
-                    observation
-                        .remaining()
-                        .is_some_and(|text| text.bytes().any(|byte| matches!(byte, b'1'..=b'9')))
-                }
-            });
-        let text = if role == "dishwasher" {
-            profiles
-                .dishwasher
-                .as_ref()
-                .and_then(|profile| profile.duration_entity.as_deref())
-                .and_then(|name| rows.iter().find(|row| row.entity == name))
-                .and_then(|row| row.observation)
-                .and_then(Observation::remaining)
-        } else {
-            observation.and_then(Observation::remaining)
-        }
-        .unwrap_or("");
-        let mut refs = Vec::new();
-        for (suffix, label) in [("start", "Start"), ("pause", "Pause")] {
-            if let Some(target) = layout.appliances.get(&format!("{role}_{suffix}")) {
-                if let Some(action) = primary
-                    .iter()
-                    .find(|action| &action.entity == target)
-                    .and_then(|action| action_reference(&action.id, label, items))
-                {
-                    refs.push(action);
-                }
-            }
-        }
-        output.push(json!({"kind":"summary","id":format!("ha-{role}"),"surface":"sidebar","order":60,
-            "title":title,"icon":icon,"active":active,"visible":layout.shown(role)&&active,"text":text,"actions":refs}));
+        output.push(appliance_summary(
+            layout,
+            rows,
+            items,
+            profiles,
+            &primary,
+            connected,
+            Appliance {
+                role,
+                title,
+                icon,
+                source,
+            },
+        ));
     }
     if layout.shown("weather") {
-        if let Some(row) = rows.iter().find(|row| {
-            row.observation
-                .is_some_and(|observation| observation.available() && observation.weather.is_some())
-        }) {
-            let mut weather = row
-                .observation
-                .and_then(|observation| observation.weather.clone())
-                .expect("selected weather");
-            weather["kind"] = json!("weather");
-            weather["id"] = json!("ha-weather");
-            weather["surface"] = json!("sidebar");
-            weather["order"] = json!(10);
-            weather["title"] = row.item["title"].clone();
+        if let Some(weather) = weather_item(rows) {
             output.push(weather);
         }
     }

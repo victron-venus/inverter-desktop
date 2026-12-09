@@ -324,8 +324,90 @@ pub fn configured_actions(
     configured
 }
 
+fn validate_list(
+    entities: &[String],
+    limit: usize,
+    accepts: impl Fn(&str) -> bool,
+    error: &'static str,
+) -> Result<(), &'static str> {
+    if entities.len() > limit || entities.iter().any(|entity| !accepts(entity)) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn merge_entities(entities: &mut Vec<String>, groups: [&[String]; 6]) {
+    for entity in groups.into_iter().flatten() {
+        if !entities.contains(entity) {
+            entities.push(entity.clone());
+        }
+    }
+}
+
+fn dishwasher_profile(values: &Values) -> Result<Option<DishwasherProfile>, &'static str> {
+    let running_entity = optional_entity(&values.dishwasher_running_entity)?;
+    let duration_entity = optional_entity(&values.dishwasher_duration_entity)?;
+    match (running_entity, duration_entity) {
+        (None, None) => Ok(None),
+        (Some(running_entity), duration_entity)
+            if duration_entity.as_ref() != Some(&running_entity) =>
+        {
+            Ok(Some(DishwasherProfile {
+                running_entity,
+                duration_entity,
+            }))
+        }
+        _ => Err("invalid dishwasher roles"),
+    }
+}
+
+fn appliance_primaries<'a>(
+    dishwasher: Option<&'a DishwasherProfile>,
+    washer: Option<&'a String>,
+    dryer: Option<&'a String>,
+) -> Result<HashSet<&'a String>, &'static str> {
+    let mut primaries = HashSet::new();
+    if let Some(profile) = dishwasher {
+        primaries.insert(&profile.running_entity);
+    }
+    for entity in washer.into_iter().chain(dryer) {
+        if !primaries.insert(entity) {
+            return Err("duplicate appliance primary");
+        }
+    }
+    Ok(primaries)
+}
+
+fn add_discovery_domains(domains: &str, prefixes: &mut Vec<String>) -> Result<(), &'static str> {
+    if domains.len() > 256 {
+        return Err("invalid discovery domains");
+    }
+    for domain in domains
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if !crate::presentation::DISPLAY_DOMAINS.contains(&domain) {
+            return Err("invalid discovery domains");
+        }
+        let prefix = format!("{domain}.");
+        if !prefixes.contains(&prefix) {
+            prefixes.push(prefix);
+        }
+    }
+    Ok(())
+}
+
+fn merge_layout_entities(entities: &mut Vec<String>, layout: &crate::presentation::Layout) {
+    for entity in layout.entities() {
+        if !entities.contains(entity) {
+            entities.push(entity.clone());
+        }
+    }
+}
+
 impl Configuration {
-    pub fn validate(self) -> Result<Validated, &'static str> {
+    fn validate_revision(&self) -> Result<(), &'static str> {
         let revision = &self.revision;
         if revision.is_empty()
             || revision.len() > 128
@@ -333,104 +415,88 @@ impl Configuration {
             || !revision
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
-            || serde_json::to_vec(&self)
+            || serde_json::to_vec(self)
                 .map_err(|_| "invalid configuration")?
                 .len()
                 > MAX_CONFIGURATION_BYTES
         {
             return Err("invalid configuration");
         }
+        Ok(())
+    }
+
+    pub fn validate(self) -> Result<Validated, &'static str> {
+        self.validate_revision()?;
         let token = &self.secrets.ha_token;
         if token.is_empty() || token.len() > 4096 || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("invalid HA token");
         }
         let mut entities = entity_list(&self.values.watch_entities, MAX_ENTITY_LIST_BYTES)?;
         let action_entities = entity_list(&self.values.action_entities, MAX_ENTITY_LIST_BYTES)?;
-        if action_entities.len() > MAX_ACTION_ENTITIES
-            || action_entities
-                .iter()
-                .any(|entity| !matches!(entity.split_once('.'), Some(("button" | "scene", _))))
-        {
-            return Err("invalid HA action entities");
-        }
+        validate_list(
+            &action_entities,
+            MAX_ACTION_ENTITIES,
+            |entity| matches!(entity.split_once('.'), Some(("button" | "scene", _))),
+            "invalid HA action entities",
+        )?;
         let media_player_entities =
             entity_list(&self.values.media_player_entities, MAX_ENTITY_LIST_BYTES)?;
-        if media_player_entities.len() > MAX_MEDIA_PLAYER_ENTITIES
-            || media_player_entities
-                .iter()
-                .any(|entity| !entity.starts_with("media_player."))
-        {
-            return Err("invalid HA media player entities");
-        }
+        validate_list(
+            &media_player_entities,
+            MAX_MEDIA_PLAYER_ENTITIES,
+            |entity| entity.starts_with("media_player."),
+            "invalid HA media player entities",
+        )?;
         let binary_entities = entity_list(&self.values.binary_entities, MAX_ENTITY_LIST_BYTES)?;
-        if binary_entities.len() > MAX_BINARY_ENTITIES
-            || binary_entities
-                .iter()
-                .any(|entity| BinaryDomain::from_entity(entity).is_none())
-        {
-            return Err("invalid HA binary entities");
-        }
+        validate_list(
+            &binary_entities,
+            MAX_BINARY_ENTITIES,
+            |entity| BinaryDomain::from_entity(entity).is_some(),
+            "invalid HA binary entities",
+        )?;
         let cover_entities = entity_list(&self.values.cover_entities, MAX_ENTITY_LIST_BYTES)?;
-        if cover_entities.len() > MAX_COVER_ENTITIES
-            || cover_entities
-                .iter()
-                .any(|entity| !entity.starts_with("cover."))
-        {
-            return Err("invalid HA cover entities");
-        }
+        validate_list(
+            &cover_entities,
+            MAX_COVER_ENTITIES,
+            |entity| entity.starts_with("cover."),
+            "invalid HA cover entities",
+        )?;
         let number_entities = entity_list(&self.values.number_entities, MAX_ENTITY_LIST_BYTES)?;
-        if number_entities.len() > MAX_NUMBER_ENTITIES
-            || number_entities
-                .iter()
-                .any(|entity| !entity.starts_with("number."))
-        {
-            return Err("invalid HA number entities");
-        }
+        validate_list(
+            &number_entities,
+            MAX_NUMBER_ENTITIES,
+            |entity| entity.starts_with("number."),
+            "invalid HA number entities",
+        )?;
         let cover_position_entities =
             entity_list(&self.values.cover_position_entities, MAX_ENTITY_LIST_BYTES)?;
-        if cover_position_entities.len() > MAX_COVER_POSITION_ENTITIES
-            || cover_position_entities
-                .iter()
-                .any(|entity| !entity.starts_with("cover."))
-        {
-            return Err("invalid HA cover position entities");
-        }
-        if action_entities.len()
+        validate_list(
+            &cover_position_entities,
+            MAX_COVER_POSITION_ENTITIES,
+            |entity| entity.starts_with("cover."),
+            "invalid HA cover position entities",
+        )?;
+        let buttons = action_entities.len()
             + 3 * media_player_entities.len()
             + 2 * binary_entities.len()
             + 3 * cover_entities.len()
             + number_entities.len()
-            + cover_position_entities.len()
-            > MAX_ACTION_BUTTONS
-        {
+            + cover_position_entities.len();
+        if buttons > MAX_ACTION_BUTTONS {
             return Err("too many HA action buttons");
         }
-        for entity in action_entities
-            .iter()
-            .chain(&media_player_entities)
-            .chain(&binary_entities)
-            .chain(&cover_entities)
-            .chain(&number_entities)
-            .chain(&cover_position_entities)
-        {
-            if !entities.contains(entity) {
-                entities.push(entity.clone());
-            }
-        }
-        let running_entity = optional_entity(&self.values.dishwasher_running_entity)?;
-        let duration_entity = optional_entity(&self.values.dishwasher_duration_entity)?;
-        let dishwasher = match (running_entity, duration_entity) {
-            (None, None) => None,
-            (Some(running_entity), duration_entity)
-                if duration_entity.as_ref() != Some(&running_entity) =>
-            {
-                Some(DishwasherProfile {
-                    running_entity,
-                    duration_entity,
-                })
-            }
-            _ => return Err("invalid dishwasher roles"),
-        };
+        merge_entities(
+            &mut entities,
+            [
+                &action_entities,
+                &media_player_entities,
+                &binary_entities,
+                &cover_entities,
+                &number_entities,
+                &cover_position_entities,
+            ],
+        );
+        let dishwasher = dishwasher_profile(&self.values)?;
         if let Some(profile) = &dishwasher {
             for entity in
                 std::iter::once(&profile.running_entity).chain(profile.duration_entity.as_ref())
@@ -442,17 +508,15 @@ impl Configuration {
         }
         let washer_remaining_entity = optional_entity(&self.values.washer_remaining_entity)?;
         let dryer_remaining_entity = optional_entity(&self.values.dryer_remaining_entity)?;
-        let mut primaries = HashSet::new();
-        if let Some(profile) = &dishwasher {
-            primaries.insert(&profile.running_entity);
-        }
+        appliance_primaries(
+            dishwasher.as_ref(),
+            washer_remaining_entity.as_ref(),
+            dryer_remaining_entity.as_ref(),
+        )?;
         for entity in washer_remaining_entity
             .iter()
             .chain(&dryer_remaining_entity)
         {
-            if !primaries.insert(entity) {
-                return Err("duplicate appliance primary");
-            }
             if !entities.contains(entity) {
                 entities.push(entity.clone());
             }
@@ -461,31 +525,10 @@ impl Configuration {
             return Err("too many watched entities");
         }
         let mut discovery_prefixes = discovery_prefixes(&self.values.discovery_prefixes)?;
-        if self.values.discovery_domains.len() > 256 {
-            return Err("invalid discovery domains");
-        }
-        for domain in self
-            .values
-            .discovery_domains
-            .split([',', '\n'])
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            if !crate::presentation::DISPLAY_DOMAINS.contains(&domain) {
-                return Err("invalid discovery domains");
-            }
-            let prefix = format!("{domain}.");
-            if !discovery_prefixes.contains(&prefix) {
-                discovery_prefixes.push(prefix);
-            }
-        }
+        add_discovery_domains(&self.values.discovery_domains, &mut discovery_prefixes)?;
         let layout = crate::presentation::Layout::parse(&self.values.dashboard_layout)?;
         if let Some(layout) = &layout {
-            for entity in layout.entities() {
-                if !entities.contains(entity) {
-                    entities.push(entity.clone());
-                }
-            }
+            merge_layout_entities(&mut entities, layout);
         }
         if entities.len() > MAX_ENTITIES {
             return Err("too many watched entities");

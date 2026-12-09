@@ -483,21 +483,270 @@ async fn request_headers(stream: &TcpStream) -> Result<String, ()> {
     .map_err(|_| ())?
 }
 
+/// Split `METHOD /path HTTP/1.1` off the request line.
+fn request_target(headers: &str) -> Result<(&str, &str), ()> {
+    headers
+        .lines()
+        .next()
+        .and_then(|line| line.strip_suffix(" HTTP/1.1"))
+        .and_then(|line| line.split_once(' '))
+        .ok_or(())
+}
+
+/// Answer the HA websocket handshake, proving the token never leaks via headers.
+async fn serve_websocket(
+    stream: TcpStream,
+    headers: &str,
+    path: String,
+    expected_token: &str,
+    observed: Arc<Mutex<Observations>>,
+    active: Arc<AtomicUsize>,
+    events: broadcast::Receiver<Value>,
+) -> Result<(), ()> {
+    let lower = headers.to_ascii_lowercase();
+    if lower.contains("\r\nauthorization:") || lower.contains("\r\ncookie:") {
+        return Err(());
+    }
+    let mut websocket = tokio_tungstenite::accept_async(stream)
+        .await
+        .map_err(|_| ())?;
+    websocket
+        .send(Message::Text(
+            json!({"type":"auth_required","ha_version":"2026.9"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .map_err(|_| ())?;
+    let auth = timeout(WAIT, websocket.next())
+        .await
+        .map_err(|_| ())?
+        .ok_or(())?
+        .map_err(|_| ())?;
+    let auth: Value = serde_json::from_str(auth.to_text().map_err(|_| ())?).map_err(|_| ())?;
+    if auth["type"] != "auth"
+        || auth["access_token"].as_str() != Some(expected_token)
+        || auth.as_object().is_none_or(|value| value.len() != 2)
+    {
+        return Err(());
+    }
+    websocket
+        .send(Message::Text(
+            json!({"type":"auth_ok","ha_version":"2026.9"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .map_err(|_| ())?;
+    active.fetch_add(1, Ordering::AcqRel);
+    let _socket = ActiveSocket(active);
+    observed.lock().unwrap().record(&path, "auth");
+    relay_websocket(websocket, &path, observed, events).await
+}
+
+/// Serve the authenticated event socket until the client closes it.
+async fn relay_websocket(
+    mut websocket: tokio_tungstenite::WebSocketStream<TcpStream>,
+    path: &str,
+    observed: Arc<Mutex<Observations>>,
+    mut events: broadcast::Receiver<Value>,
+) -> Result<(), ()> {
+    let mut subscribed = false;
+    loop {
+        tokio::select! {
+            incoming = websocket.next() => {
+                let Some(incoming) = incoming else { return Ok(()) };
+                let incoming = match incoming { Ok(message) => message, Err(_) => return Ok(()) };
+                match incoming {
+                    Message::Text(text) => {
+                        let message: Value = serde_json::from_str(&text).map_err(|_| ())?;
+                        match message["type"].as_str() {
+                            Some("subscribe_events") if !subscribed && message == json!({"id":1,"type":"subscribe_events","event_type":"state_changed"}) => {
+                                subscribed = true;
+                                observed.lock().unwrap().record(path, "subscribe");
+                                websocket.send(Message::Text(json!({"id":1,"type":"result","success":true,"result":null}).to_string().into())).await.map_err(|_| ())?;
+                            }
+                            Some("ping") if message["id"].as_u64().is_some_and(|id| id >= 2) => {
+                                websocket.send(Message::Text(json!({"id":message["id"],"type":"pong"}).to_string().into())).await.map_err(|_| ())?;
+                            }
+                            _ => return Err(()),
+                        }
+                    }
+                    Message::Ping(bytes) => websocket.send(Message::Pong(bytes)).await.map_err(|_| ())?,
+                    Message::Pong(_) => {},
+                    Message::Close(_) => return Ok(()),
+                    _ => return Err(()),
+                }
+            }
+            event = events.recv() => {
+                let event = event.map_err(|_| ())?;
+                if subscribed {
+                    websocket.send(Message::Text(json!({"id":1,"type":"event","event":event}).to_string().into())).await.map_err(|_| ())?;
+                }
+            }
+        }
+    }
+}
+
+/// Resolve a state entity from the fixture map or its canned value.
+fn state_response(
+    entity: &str,
+    services: &Option<ServiceControl>,
+) -> Result<(&'static str, Value), ()> {
+    let mapped = services
+        .as_ref()
+        .and_then(|control| control.mapped_states.as_ref())
+        .and_then(|states| states.lock().unwrap().get(entity).cloned());
+    if let Some(value) = mapped {
+        return Ok(("200 OK", value));
+    }
+    canned_state(entity, services).ok_or(())
+}
+
+fn numeric_response(entity: &str) -> (&'static str, Value) {
+    let value = match entity {
+        "number.invalid" => number_state(entity, "1", 0.0, 10.0, 0.0),
+        "number.next" => number_state(entity, "7", 0.0, 10.0, 1.0),
+        _ => number_state(entity, "-0.3", -0.5, 0.5, 0.1),
+    };
+    ("200 OK", value)
+}
+
+fn position_response(entity: &str) -> (&'static str, Value) {
+    (
+        "200 OK",
+        position_state(
+            entity,
+            20,
+            if entity == "cover.no_position" { 3 } else { 15 },
+        ),
+    )
+}
+
+fn cover_response(entity: &str) -> (&'static str, Value) {
+    let (state, features) = match entity {
+        "cover.open_only" => ("opening", json!(1)),
+        "cover.malformed" => ("closed", json!("11")),
+        "cover.unavailable" => ("unavailable", json!(11)),
+        _ => ("closed", json!(11)),
+    };
+    ("200 OK", cover_state(entity, state, Some(features)))
+}
+
+fn binary_response(entity: &str) -> (&'static str, Value) {
+    if matches!(entity, "switch.missing" | "light.missing") {
+        return ("404 Not Found", json!({"message":"Entity not found"}));
+    }
+    let state = match entity {
+        "switch.unknown" => "unknown",
+        "input_boolean.unavailable" => "unavailable",
+        "light.invalid" => "idle",
+        _ => "off",
+    };
+    ("200 OK", entity_state(entity, state, entity))
+}
+
+fn media_response(entity: &str) -> (&'static str, Value) {
+    let state = match entity {
+        "media_player.unknown" => "unknown",
+        "media_player.unavailable" => "unavailable",
+        _ => "idle",
+    };
+    ("200 OK", entity_state(entity, state, entity))
+}
+
+/// Canned entity payloads exercised by the HA worker integration tests.
+fn canned_state(entity: &str, services: &Option<ServiceControl>) -> Option<(&'static str, Value)> {
+    let enabled = |pick: fn(&ServiceControl) -> bool| services.as_ref().is_some_and(pick);
+    let response = match entity {
+        "sensor.temperature" => ("200 OK", entity_state(entity, "21.5", "Temperature")),
+        "input_boolean.do_not_supply_charger" => {
+            ("200 OK", entity_state(entity, "on", "Do not charge EV"))
+        }
+        "sensor.missing" => ("404 Not Found", json!({"message":"Entity not found"})),
+        "sensor.next" => ("200 OK", entity_state(entity, "7", "Next sensor")),
+        "binary_sensor.dishwasher_running" => ("200 OK", entity_state(entity, "on", "Dishwasher")),
+        "sensor.dishwasher_duration" => (
+            "200 OK",
+            entity_state(entity, "01:23:45", "Dishwasher runtime"),
+        ),
+        "binary_sensor.dishwasher_next_running" => {
+            ("200 OK", entity_state(entity, "off", "Next dishwasher"))
+        }
+        "sensor.dishwasher_next_duration" => (
+            "200 OK",
+            entity_state(entity, "02:00:00", "Next dishwasher runtime"),
+        ),
+        "sensor.washer_remaining" => ("200 OK", entity_state(entity, "00:25:00", "Washer")),
+        "sensor.dryer_remaining" => ("200 OK", entity_state(entity, "00:40:00", "Dryer")),
+        "sensor.washer_next_remaining" => {
+            ("200 OK", entity_state(entity, "00:10:00", "Next washer"))
+        }
+        "sensor.dryer_next_remaining" => ("200 OK", entity_state(entity, "00:20:00", "Next dryer")),
+        "weather.home" => ("200 OK", weather_state(entity, "sunny")),
+        "weather.next" => {
+            let mut value = weather_state(entity, "rainy");
+            value["attributes"]["temperature"] = json!(7);
+            value["attributes"]
+                .as_object_mut()
+                .unwrap()
+                .remove("forecast");
+            ("200 OK", value)
+        }
+        "button.do_not_supply_charger" | "scene.evening" | "scene.next" if services.is_some() => {
+            ("200 OK", entity_state(entity, "unknown", entity))
+        }
+        target if enabled(|c| c.numeric_enabled) && NUMBER_TARGETS.contains(&target) => {
+            numeric_response(target)
+        }
+        target if enabled(|c| c.numeric_enabled) && POSITION_TARGETS.contains(&target) => {
+            position_response(target)
+        }
+        target if enabled(|c| c.cover_enabled) && COVER_TARGETS.contains(&target) => {
+            cover_response(target)
+        }
+        target if enabled(|c| c.binary_enabled) && BINARY_TARGETS.contains(&target) => {
+            binary_response(target)
+        }
+        target if enabled(|c| c.media_enabled) && MEDIA_TARGETS.contains(&target) => {
+            media_response(target)
+        }
+        _ => return None,
+    };
+    Some(response)
+}
+
+async fn write_json_response(
+    stream: &mut TcpStream,
+    headers: &str,
+    path: &str,
+    observed: &Arc<Mutex<Observations>>,
+    status: &str,
+    value: &Value,
+) -> Result<(), ()> {
+    let mut consumed = vec![0; headers.len()];
+    stream.read_exact(&mut consumed).await.map_err(|_| ())?;
+    observed.lock().unwrap().record(path, "state");
+    let bytes = serde_json::to_vec(value).unwrap();
+    let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+    stream
+        .write_all(response.as_bytes())
+        .await
+        .map_err(|_| ())?;
+    stream.write_all(&bytes).await.map_err(|_| ())?;
+    stream.shutdown().await.map_err(|_| ())
+}
+
 async fn serve_connection(
     mut stream: TcpStream,
     credentials: Arc<BTreeMap<String, String>>,
     observed: Arc<Mutex<Observations>>,
     active: Arc<AtomicUsize>,
-    mut events: broadcast::Receiver<Value>,
+    events: broadcast::Receiver<Value>,
     services: Option<ServiceControl>,
 ) -> Result<(), ()> {
     let headers = request_headers(&stream).await?;
-    let (method, path) = headers
-        .lines()
-        .next()
-        .and_then(|line| line.strip_suffix(" HTTP/1.1"))
-        .and_then(|line| line.split_once(' '))
-        .ok_or(())?;
+    let (method, path) = request_target(&headers)?;
     if method != "GET" && (method != "POST" || services.is_none()) {
         return Err(());
     }
@@ -508,78 +757,16 @@ async fn serve_connection(
         .ok_or(())?;
     let lower = headers.to_ascii_lowercase();
     if method == "GET" && path == format!("{prefix}api/websocket") {
-        if lower.contains("\r\nauthorization:") || lower.contains("\r\ncookie:") {
-            return Err(());
-        }
-        let mut websocket = tokio_tungstenite::accept_async(stream)
-            .await
-            .map_err(|_| ())?;
-        websocket
-            .send(Message::Text(
-                json!({"type":"auth_required","ha_version":"2026.9"})
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .map_err(|_| ())?;
-        let auth = timeout(WAIT, websocket.next())
-            .await
-            .map_err(|_| ())?
-            .ok_or(())?
-            .map_err(|_| ())?;
-        let auth: Value = serde_json::from_str(auth.to_text().map_err(|_| ())?).map_err(|_| ())?;
-        if auth["type"] != "auth"
-            || auth["access_token"].as_str() != Some(expected_token.as_str())
-            || auth.as_object().is_none_or(|value| value.len() != 2)
-        {
-            return Err(());
-        }
-        websocket
-            .send(Message::Text(
-                json!({"type":"auth_ok","ha_version":"2026.9"})
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .map_err(|_| ())?;
-        active.fetch_add(1, Ordering::AcqRel);
-        let _socket = ActiveSocket(active);
-        observed.lock().unwrap().record(&path, "auth");
-        let mut subscribed = false;
-        loop {
-            tokio::select! {
-                incoming = websocket.next() => {
-                    let Some(incoming) = incoming else { return Ok(()) };
-                    let incoming = match incoming { Ok(message) => message, Err(_) => return Ok(()) };
-                    match incoming {
-                        Message::Text(text) => {
-                            let message: Value = serde_json::from_str(&text).map_err(|_| ())?;
-                            match message["type"].as_str() {
-                                Some("subscribe_events") if !subscribed && message == json!({"id":1,"type":"subscribe_events","event_type":"state_changed"}) => {
-                                    subscribed = true;
-                                    observed.lock().unwrap().record(&path, "subscribe");
-                                    websocket.send(Message::Text(json!({"id":1,"type":"result","success":true,"result":null}).to_string().into())).await.map_err(|_| ())?;
-                                }
-                                Some("ping") if message["id"].as_u64().is_some_and(|id| id >= 2) => {
-                                    websocket.send(Message::Text(json!({"id":message["id"],"type":"pong"}).to_string().into())).await.map_err(|_| ())?;
-                                }
-                                _ => return Err(()),
-                            }
-                        }
-                        Message::Ping(bytes) => websocket.send(Message::Pong(bytes)).await.map_err(|_| ())?,
-                        Message::Pong(_) => {},
-                        Message::Close(_) => return Ok(()),
-                        _ => return Err(()),
-                    }
-                }
-                event = events.recv() => {
-                    let event = event.map_err(|_| ())?;
-                    if subscribed {
-                        websocket.send(Message::Text(json!({"id":1,"type":"event","event":event}).to_string().into())).await.map_err(|_| ())?;
-                    }
-                }
-            }
-        }
+        return serve_websocket(
+            stream,
+            &headers,
+            path,
+            expected_token,
+            observed,
+            active,
+            events,
+        )
+        .await;
     }
     let authorized = headers.lines().any(|line| {
         line.split_once(':').is_some_and(|(name, value)| {
@@ -606,155 +793,15 @@ async fn serve_connection(
         let discovery = services.and_then(|control| control.discovery).ok_or(())?;
         return serve_discovery(stream, &headers, &path, observed, active, discovery).await;
     }
-    if !path.starts_with(&format!("{prefix}api/states/")) || path.contains('?') {
+    let Some(entity) = path.strip_prefix(&format!("{prefix}api/states/")) else {
+        return Err(());
+    };
+    if path.contains('?') {
         return Err(());
     }
-    let entity = path
-        .strip_prefix(&format!("{prefix}api/states/"))
-        .ok_or(())?;
-    let mapped = services
-        .as_ref()
-        .and_then(|control| control.mapped_states.as_ref())
-        .and_then(|states| states.lock().unwrap().get(entity).cloned());
-    let (status, value) = if let Some(value) = mapped {
-        ("200 OK", value)
-    } else {
-        match entity {
-            "sensor.temperature" => ("200 OK", entity_state(entity, "21.5", "Temperature")),
-            "input_boolean.do_not_supply_charger" => {
-                ("200 OK", entity_state(entity, "on", "Do not charge EV"))
-            }
-            "sensor.missing" => ("404 Not Found", json!({"message":"Entity not found"})),
-            "sensor.next" => ("200 OK", entity_state(entity, "7", "Next sensor")),
-            "binary_sensor.dishwasher_running" => {
-                ("200 OK", entity_state(entity, "on", "Dishwasher"))
-            }
-            "sensor.dishwasher_duration" => (
-                "200 OK",
-                entity_state(entity, "01:23:45", "Dishwasher runtime"),
-            ),
-            "binary_sensor.dishwasher_next_running" => {
-                ("200 OK", entity_state(entity, "off", "Next dishwasher"))
-            }
-            "sensor.dishwasher_next_duration" => (
-                "200 OK",
-                entity_state(entity, "02:00:00", "Next dishwasher runtime"),
-            ),
-            "sensor.washer_remaining" => ("200 OK", entity_state(entity, "00:25:00", "Washer")),
-            "sensor.dryer_remaining" => ("200 OK", entity_state(entity, "00:40:00", "Dryer")),
-            "sensor.washer_next_remaining" => {
-                ("200 OK", entity_state(entity, "00:10:00", "Next washer"))
-            }
-            "sensor.dryer_next_remaining" => {
-                ("200 OK", entity_state(entity, "00:20:00", "Next dryer"))
-            }
-            "weather.home" => ("200 OK", weather_state(entity, "sunny")),
-            "weather.next" => {
-                let mut value = weather_state(entity, "rainy");
-                value["attributes"]["temperature"] = json!(7);
-                value["attributes"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("forecast");
-                ("200 OK", value)
-            }
-            "button.do_not_supply_charger" | "scene.evening" | "scene.next"
-                if services.is_some() =>
-            {
-                ("200 OK", entity_state(entity, "unknown", entity))
-            }
-            entity
-                if services
-                    .as_ref()
-                    .is_some_and(|control| control.numeric_enabled)
-                    && NUMBER_TARGETS.contains(&entity) =>
-            {
-                let value = match entity {
-                    "number.invalid" => number_state(entity, "1", 0.0, 10.0, 0.0),
-                    "number.next" => number_state(entity, "7", 0.0, 10.0, 1.0),
-                    _ => number_state(entity, "-0.3", -0.5, 0.5, 0.1),
-                };
-                ("200 OK", value)
-            }
-            entity
-                if services
-                    .as_ref()
-                    .is_some_and(|control| control.numeric_enabled)
-                    && POSITION_TARGETS.contains(&entity) =>
-            {
-                (
-                    "200 OK",
-                    position_state(
-                        entity,
-                        20,
-                        if entity == "cover.no_position" { 3 } else { 15 },
-                    ),
-                )
-            }
-            entity
-                if services
-                    .as_ref()
-                    .is_some_and(|control| control.cover_enabled)
-                    && COVER_TARGETS.contains(&entity) =>
-            {
-                let (state, features) = match entity {
-                    "cover.open_only" => ("opening", json!(1)),
-                    "cover.malformed" => ("closed", json!("11")),
-                    "cover.unavailable" => ("unavailable", json!(11)),
-                    _ => ("closed", json!(11)),
-                };
-                ("200 OK", cover_state(entity, state, Some(features)))
-            }
-            entity
-                if services
-                    .as_ref()
-                    .is_some_and(|control| control.binary_enabled)
-                    && BINARY_TARGETS.contains(&entity) =>
-            {
-                match entity {
-                    "switch.missing" | "light.missing" => {
-                        ("404 Not Found", json!({"message":"Entity not found"}))
-                    }
-                    _ => {
-                        let state = match entity {
-                            "switch.unknown" => "unknown",
-                            "input_boolean.unavailable" => "unavailable",
-                            "light.invalid" => "idle",
-                            _ => "off",
-                        };
-                        ("200 OK", entity_state(entity, state, entity))
-                    }
-                }
-            }
-            entity
-                if services
-                    .as_ref()
-                    .is_some_and(|control| control.media_enabled)
-                    && MEDIA_TARGETS.contains(&entity) =>
-            {
-                let state = match entity {
-                    "media_player.unknown" => "unknown",
-                    "media_player.unavailable" => "unavailable",
-                    _ => "idle",
-                };
-                ("200 OK", entity_state(entity, state, entity))
-            }
-            _ => return Err(()),
-        }
-    };
-    let mut consumed = vec![0; headers.len()];
-    stream.read_exact(&mut consumed).await.map_err(|_| ())?;
-    observed.lock().unwrap().record(&path, "state");
-    let bytes = serde_json::to_vec(&value).unwrap();
-    let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
-    stream
-        .write_all(response.as_bytes())
-        .await
-        .map_err(|_| ())?;
-    stream.write_all(&bytes).await.map_err(|_| ())?;
-    stream.shutdown().await.map_err(|_| ())
+    let (status, value) = state_response(entity, &services)?;
+    write_json_response(&mut stream, &headers, &path, &observed, status, &value).await
 }
-
 async fn serve_discovery(
     mut stream: TcpStream,
     headers: &str,

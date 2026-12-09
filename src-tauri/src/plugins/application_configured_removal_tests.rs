@@ -1,6 +1,12 @@
-use super::*;
+use super::{
+    configured_application, configured_status, declared_package, fs, grouped_declaration,
+    install_group_fixture, json, settings_test_key, Arc, AtomicUsize, BTreeMap,
+    DesktopPluginConfig, Duration, Mutex, Ordering, PackageApplication, PluginHost, SettingsStore,
+};
 use crate::plugins::application::management::declaration_revision;
+use crate::plugins::application::{remove_configured_declaration, PluginDesiredChange};
 use crate::plugins::settings_store::SettingsData;
+use tokio::sync::Notify;
 
 fn saved_config(declarations: Vec<DesktopPluginConfig>) -> Arc<Mutex<crate::FullConfig>> {
     Arc::new(Mutex::new(crate::FullConfig {

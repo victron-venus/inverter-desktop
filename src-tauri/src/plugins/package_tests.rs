@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    canonical_manifest_bytes, manifest_signing_payload, read_regular_file, sha256_hex, u16_at,
+    u32_at, verify_archive, verify_archive_bytes, verify_pinned_archive_bytes, Cursor,
+    PluginManifest, PublisherTrust, TrustStore, MANIFEST_PATH, MAX_ARCHIVE_BYTES,
+};
 use crate::plugins::protocol::{InventoryEntry, PluginPermission, SignatureMetadata};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;

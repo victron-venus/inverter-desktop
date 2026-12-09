@@ -651,6 +651,99 @@ fn needs_setup(config: &FullConfig, had_saved_config: bool) -> bool {
     !resolve_setup_completed(config, had_saved_config)
 }
 
+/// Read an environment variable, treating blanks as absent.
+#[cfg(desktop)]
+fn env_seed(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// Seed legacy HA/discovery settings from `HA_SERVER` without persisting them.
+#[cfg(desktop)]
+fn seed_server_from_env(config: &mut FullConfig, server: &str) {
+    let url_base = if server.contains("://") {
+        server.to_string()
+    } else {
+        format!("http://{}", server)
+    };
+
+    let host_part = url_base
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let host_only = host_part
+        .split('/')
+        .next()
+        .unwrap_or(host_part)
+        .split(':')
+        .next()
+        .unwrap_or(host_part);
+
+    config.ha_url = Some(format!("http://{}", host_only));
+    config.mqtt_ha_host = Some(host_only.to_string());
+
+    let port = host_part.split(':').nth(1).and_then(|port_str| {
+        port_str
+            .split('/')
+            .next()
+            .unwrap_or(port_str)
+            .parse::<u16>()
+            .ok()
+    });
+    if let Some(port) = port {
+        config.ha_port = Some(port);
+        info!("Config: Parsed port {} from HA_SERVER", port);
+    }
+    info!(
+        "Config: Seeded ha_url={:?}, mqtt_ha_host={:?}",
+        config.ha_url, config.mqtt_ha_host
+    );
+}
+
+/// Auto-fill onboarding settings from environment variables on first run.
+#[cfg(desktop)]
+fn seed_config_from_env(config: &mut FullConfig) {
+    if let Some(server) = env_seed("HA_SERVER") {
+        info!("Config: Found HA_SERVER={}", server);
+        seed_server_from_env(config, &server);
+    }
+    if let Some(token) = env_seed("HA_TOKEN") {
+        info!("Config: Found HA_TOKEN (length={})", token.len());
+        config.ha_longlived_token = Some(token);
+    }
+    if let Some(user) = env_seed("HA_MQTT_USER") {
+        info!("Config: Found HA_MQTT_USER={}", user);
+        config.mqtt_ha_login = Some(user);
+    }
+    if let Some(pwd) = env_seed("HA_MQTT_PWD") {
+        info!("Config: Found HA_MQTT_PWD");
+        config.mqtt_ha_password = Some(pwd);
+    }
+    if config.ha_url.is_some() && config.ha_longlived_token.is_some() {
+        info!("Config: Retaining legacy direct HA preference for optional migration");
+        config.ha_use_direct_api = true;
+    }
+}
+
+/// Backfill legacy defaults, reporting whether an existing install needs a save.
+#[allow(unused_mut)]
+fn backfill_defaults(config: &mut FullConfig, had_saved_config: bool) -> bool {
+    let mut persist = false;
+    #[cfg(desktop)]
+    if config.ha_port.is_none() {
+        config.ha_port = Some(DEFAULT_HA_PORT);
+        persist |= had_saved_config;
+    }
+    if config.mqtt_port == 0 {
+        config.mqtt_port = DEFAULT_MQTT_PORT;
+        persist |= had_saved_config;
+    }
+    #[cfg(desktop)]
+    if config.mqtt_ha_port.is_none() {
+        config.mqtt_ha_port = Some(DEFAULT_MQTT_PORT);
+        persist |= had_saved_config;
+    }
+    persist
+}
+
 #[tauri::command]
 fn get_config(app: tauri::AppHandle) -> Result<FullConfig, String> {
     let _update = CONFIG_UPDATE_GATE
@@ -659,105 +752,18 @@ fn get_config(app: tauri::AppHandle) -> Result<FullConfig, String> {
     let mut config = load_config(&app)?;
 
     let had_saved_config = config_store::has_saved_config(&app)?;
-    #[cfg(desktop)]
-    let is_first_run = !had_saved_config;
 
     // Persist only real migrations / backfills for existing installs — never burn first-run.
     let mut persist = false;
 
+    // Auto-fill from env ONLY on first run (in-memory; wizard must save).
     #[cfg(desktop)]
-    if is_first_run {
+    if !had_saved_config {
         info!("Config: First run detected. Checking environment variables for seeding...");
-        // Auto-fill from env ONLY on first run (in-memory; wizard must save).
-        if let Ok(server) = std::env::var("HA_SERVER") {
-            if !server.is_empty() {
-                info!("Config: Found HA_SERVER={}", server);
-                let url_base = if server.contains("://") {
-                    server.clone()
-                } else {
-                    format!("http://{}", server)
-                };
-
-                let host_part = url_base
-                    .trim_start_matches("http://")
-                    .trim_start_matches("https://");
-                let host_only = host_part
-                    .split('/')
-                    .next()
-                    .unwrap_or(host_part)
-                    .split(':')
-                    .next()
-                    .unwrap_or(host_part);
-
-                config.ha_url = Some(format!("http://{}", host_only));
-                config.mqtt_ha_host = Some(host_only.to_string());
-
-                if let Some(port_str) = host_part.split(':').nth(1) {
-                    if let Ok(port) = port_str
-                        .split('/')
-                        .next()
-                        .unwrap_or(port_str)
-                        .parse::<u16>()
-                    {
-                        config.ha_port = Some(port);
-                        info!("Config: Parsed port {} from HA_SERVER", port);
-                    }
-                }
-                info!(
-                    "Config: Seeded ha_url={:?}, mqtt_ha_host={:?}",
-                    config.ha_url, config.mqtt_ha_host
-                );
-            }
-        }
-
-        if let Ok(token) = std::env::var("HA_TOKEN") {
-            if !token.is_empty() {
-                info!("Config: Found HA_TOKEN (length={})", token.len());
-                config.ha_longlived_token = Some(token);
-            }
-        }
-
-        if let Ok(user) = std::env::var("HA_MQTT_USER") {
-            if !user.is_empty() {
-                info!("Config: Found HA_MQTT_USER={}", user);
-                config.mqtt_ha_login = Some(user);
-            }
-        }
-
-        if let Ok(pwd) = std::env::var("HA_MQTT_PWD") {
-            if !pwd.is_empty() {
-                info!("Config: Found HA_MQTT_PWD");
-                config.mqtt_ha_password = Some(pwd);
-            }
-        }
-
-        if config.ha_url.is_some() && config.ha_longlived_token.is_some() {
-            info!("Config: Retaining legacy direct HA preference for optional migration");
-            config.ha_use_direct_api = true;
-        }
+        seed_config_from_env(&mut config);
     }
 
-    // Default values if missing (backward compatibility)
-    #[cfg(desktop)]
-    if config.ha_port.is_none() {
-        config.ha_port = Some(DEFAULT_HA_PORT);
-        if had_saved_config {
-            persist = true;
-        }
-    }
-    if config.mqtt_port == 0 {
-        config.mqtt_port = DEFAULT_MQTT_PORT;
-        if had_saved_config {
-            persist = true;
-        }
-    }
-    #[cfg(desktop)]
-    if config.mqtt_ha_port.is_none() {
-        config.mqtt_ha_port = Some(DEFAULT_MQTT_PORT);
-        if had_saved_config {
-            persist = true;
-        }
-    }
+    persist |= backfill_defaults(&mut config, had_saved_config);
 
     // Migrate existing installs: do not show wizard for users who already have config.
     if resolve_setup_completed(&config, had_saved_config) && !config.setup_completed {
@@ -826,6 +832,43 @@ fn preserve_private_camera_config(
     Ok(())
 }
 
+/// Validate and normalise a submitted config against the stored one.
+fn prepare_saved_config(
+    app: &tauri::AppHandle,
+    config: &mut FullConfig,
+    previous: &FullConfig,
+    desktop_plugins_expected: Option<&[plugin_config::DesktopPluginConfig]>,
+) -> Result<(), String> {
+    auth::require_session(app)?;
+    auth_password::prepare_save(config, previous)?;
+    // Password derivation runs in the enclosing IPC spawn_blocking handler.
+    // A session can expire or be revoked while it runs.
+    auth::require_session(app)?;
+    plugin_config::reconcile_for_save(
+        &mut config.desktop_plugins,
+        &previous.desktop_plugins,
+        desktop_plugins_expected,
+    )?;
+    preserve_private_camera_config(config, previous)?;
+    config.modules =
+        module_config::merge_for_save(std::mem::take(&mut config.modules), &previous.modules)?;
+    auth::validate_policy(config)?;
+    // Any explicit save (wizard or Config UI) completes first-run setup.
+    config.setup_completed = true;
+    Ok(())
+}
+
+#[cfg(desktop)]
+fn notify_plugins_of_config_change(
+    app: &tauri::AppHandle,
+    previous: &FullConfig,
+    config: &FullConfig,
+) {
+    if previous.desktop_plugins != config.desktop_plugins {
+        plugins::bridge::configuration_changed(app);
+    }
+}
+
 #[tauri::command]
 fn save_config(
     app: tauri::AppHandle,
@@ -837,30 +880,19 @@ fn save_config(
         .lock()
         .map_err(|_| "Config update lock failed")?;
     let previous = load_config(&app)?;
-    auth::require_session(&app)?;
-    auth_password::prepare_save(&mut config, &previous)?;
-    // Password derivation runs in the enclosing IPC spawn_blocking handler.
-    // A session can expire or be revoked while it runs.
-    auth::require_session(&app)?;
-    plugin_config::reconcile_for_save(
-        &mut config.desktop_plugins,
-        &previous.desktop_plugins,
+    prepare_saved_config(
+        &app,
+        &mut config,
+        &previous,
         desktop_plugins_expected.as_deref(),
     )?;
-    preserve_private_camera_config(&mut config, &previous)?;
-    config.modules = module_config::merge_for_save(config.modules, &previous.modules)?;
-    auth::validate_policy(&config)?;
-    // Any explicit save (wizard or Config UI) completes first-run setup.
-    config.setup_completed = true;
     #[cfg(desktop)]
     plugins::bridge::save_configuration(&app, &window, &previous, &config)?;
     #[cfg(mobile)]
     save_config_encrypted(&app, &config)?;
     auth::revoke_if_policy_changed(&app, &previous, &config)?;
     #[cfg(desktop)]
-    if previous.desktop_plugins != config.desktop_plugins {
-        plugins::bridge::configuration_changed(&app);
-    }
+    notify_plugins_of_config_change(&app, &previous, &config);
     Ok(())
 }
 

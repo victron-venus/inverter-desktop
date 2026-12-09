@@ -140,6 +140,171 @@ fn lock_confirmed(admission: &LockAdmission, entity: &str, target: &str) -> Resu
     Ok(false)
 }
 
+struct Service<'a> {
+    client: &'a reqwest::Client,
+    configuration: &'a Validated,
+    action: &'a ConfiguredAction,
+    lock_admission: Option<&'a LockAdmission>,
+    deadline: Instant,
+    body_submitted: &'a Arc<AtomicBool>,
+    authentication_rejected: bool,
+    submitted: bool,
+}
+
+enum Resolution {
+    Submit(crate::config::Operation),
+    Confirmed,
+}
+
+fn apply_body(body: &mut Value, selected: crate::config::Operation) {
+    match selected {
+        crate::config::Operation::PrimaryCover => {
+            body["position"] = json!(0);
+        }
+        crate::config::Operation::PrimaryNumber => {
+            body["value"] = json!(0);
+        }
+        _ => {}
+    }
+}
+
+async fn consume_response(response: &mut reqwest::Response) -> Result<(), ()> {
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(());
+    }
+    let mut size = 0;
+    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        size += chunk.len();
+        if size > MAX_RESPONSE_BYTES {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+impl Service<'_> {
+    async fn resolve(&mut self, selected: crate::config::Operation) -> Result<Resolution, ()> {
+        // Resolve the primary operation from a fresh read, never from the
+        // displayed cache. Failure cannot authorize a write or a core fallback.
+        let response = self
+            .client
+            .get(self.configuration.state_url(&self.action.entity))
+            .bearer_auth(&self.configuration.token)
+            .timeout(self.deadline.saturating_duration_since(Instant::now()))
+            .send()
+            .await
+            .map_err(|_| ())?;
+        self.authentication_rejected = matches!(response.status().as_u16(), 401 | 403);
+        if !response.status().is_success() {
+            return Err(());
+        }
+        let state = network::action_state(response).await?;
+        if state["entity_id"].as_str() != Some(self.action.entity.as_str()) {
+            return Err(());
+        }
+        let value = state["state"].as_str().ok_or(())?;
+        if let Some(target) = selected.lock_target() {
+            if !matches!(value, "locked" | "unlocked") {
+                return Err(());
+            }
+            // Both current eligibility and the admission observation must
+            // survive the read. An unsafe -> safe ABA cannot revive it.
+            let admission = self.lock_admission.ok_or(())?;
+            let mut book = admission.book.lock().map_err(|_| ())?;
+            if book.connection_epoch() != admission.epoch
+                || book.lock_revision(&self.action.id) != Some(admission.revision)
+            {
+                return Err(());
+            }
+            if value == target {
+                // The explicit target already holds. Never invert intent
+                // or issue another actuation merely because state changed.
+                book.live(&self.action.entity, Some(&state));
+                return Ok(Resolution::Confirmed);
+            }
+            return Ok(Resolution::Submit(selected));
+        }
+        if let crate::config::Operation::Toggle(domain) = selected {
+            return Ok(Resolution::Submit(if value == "on" {
+                crate::config::Operation::TurnOff(domain)
+            } else {
+                crate::config::Operation::TurnOn(domain)
+            }));
+        }
+        Ok(Resolution::Submit(selected))
+    }
+
+    async fn submit(
+        &mut self,
+        selected: crate::config::Operation,
+        body: &Value,
+    ) -> Result<reqwest::Response, ()> {
+        let request = self
+            .client
+            .post(self.configuration.service_url(selected))
+            .bearer_auth(&self.configuration.token)
+            .timeout(self.deadline.saturating_duration_since(Instant::now()));
+        let request = if let Some(admission) = self.lock_admission {
+            // The body was derived from the selected literal entity and either
+            // an immutable preset or an exactly validated published grant.
+            let bytes = serde_json::to_vec(body).map_err(|_| ())?;
+            let length = bytes.len();
+            request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::CONTENT_LENGTH, length)
+                .body(reqwest::Body::wrap_stream(guarded_lock_body(
+                    (*admission).clone(),
+                    self.action.id.clone(),
+                    bytes,
+                    self.deadline,
+                    Arc::clone(self.body_submitted),
+                )))
+        } else {
+            self.submitted = true;
+            request.json(body)
+        };
+        let response = request.send().await.map_err(|_| ())?;
+        self.authentication_rejected = matches!(response.status().as_u16(), 401 | 403);
+        Ok(response)
+    }
+
+    async fn confirm_lock(&self, target: &str) -> Result<(), ()> {
+        let admission = self.lock_admission.ok_or(())?;
+        loop {
+            if lock_confirmed(admission, &self.action.entity, target)? {
+                return Ok(());
+            }
+            time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn operation(&mut self, mut body: Value) -> Result<(), ()> {
+        let mut selected = self.action.operation;
+        if matches!(selected, crate::config::Operation::Toggle(_))
+            || selected.lock_target().is_some()
+        {
+            match self.resolve(selected).await? {
+                Resolution::Submit(next) => selected = next,
+                Resolution::Confirmed => return Ok(()),
+            }
+        }
+        apply_body(&mut body, selected);
+        if self.deadline <= Instant::now() {
+            return Err(());
+        }
+        let mut response = self.submit(selected, &body).await?;
+        consume_response(&mut response).await?;
+        if let Some(target) = selected.lock_target() {
+            self.confirm_lock(target).await?;
+        }
+        Ok(())
+    }
+}
+
 async fn service(
     client: reqwest::Client,
     configuration: Arc<Validated>,
@@ -159,141 +324,36 @@ async fn service(
             authentication_rejected: false,
         };
     }
-    let mut authentication_rejected = false;
-    let mut submitted = false;
     let body_submitted = Arc::new(AtomicBool::new(false));
     let body_permit = lock_admission.as_ref().map(|admission| LockBodyPermit {
         book: admission.book.clone(),
         eligible: admission.eligible.clone(),
     });
-    let operation = async {
-        let mut selected = action.operation;
-        let mut body = body;
-        if matches!(selected, crate::config::Operation::Toggle(_))
-            || selected.lock_target().is_some()
-        {
-            // Resolve the primary operation from a fresh read, never from the
-            // displayed cache. Failure cannot authorize a write or a core fallback.
-            let response = client
-                .get(configuration.state_url(&action.entity))
-                .bearer_auth(&configuration.token)
-                .timeout(deadline.saturating_duration_since(Instant::now()))
-                .send()
-                .await
-                .map_err(|_| ())?;
-            authentication_rejected = matches!(response.status().as_u16(), 401 | 403);
-            if !response.status().is_success() {
-                return Err(());
-            }
-            let state = network::action_state(response).await?;
-            if state["entity_id"].as_str() != Some(action.entity.as_str()) {
-                return Err(());
-            }
-            let value = state["state"].as_str().ok_or(())?;
-            if let Some(target) = selected.lock_target() {
-                if !matches!(value, "locked" | "unlocked") {
-                    return Err(());
-                }
-                // Both current eligibility and the admission observation must
-                // survive the read. An unsafe -> safe ABA cannot revive it.
-                let admission = lock_admission.as_ref().ok_or(())?;
-                let mut book = admission.book.lock().map_err(|_| ())?;
-                if book.connection_epoch() != admission.epoch
-                    || book.lock_revision(&action.id) != Some(admission.revision)
-                {
-                    return Err(());
-                }
-                if value == target {
-                    // The explicit target already holds. Never invert intent
-                    // or issue another actuation merely because state changed.
-                    book.live(&action.entity, Some(&state));
-                    return Ok(());
-                }
-            } else if let crate::config::Operation::Toggle(domain) = selected {
-                selected = if value == "on" {
-                    crate::config::Operation::TurnOff(domain)
-                } else {
-                    crate::config::Operation::TurnOn(domain)
-                };
-            }
-        }
-        match selected {
-            crate::config::Operation::PrimaryCover => {
-                body["position"] = json!(0);
-            }
-            crate::config::Operation::PrimaryNumber => {
-                body["value"] = json!(0);
-            }
-            _ => {}
-        }
-        if deadline <= Instant::now() {
-            return Err(());
-        }
-        // The body was derived from the selected literal entity and either an
-        // immutable preset or an exactly validated published numeric grant.
-        let request = client
-            .post(configuration.service_url(selected))
-            .bearer_auth(&configuration.token)
-            .timeout(deadline.saturating_duration_since(Instant::now()));
-        let request = if let Some(admission) = lock_admission.as_ref() {
-            let bytes = serde_json::to_vec(&body).map_err(|_| ())?;
-            let length = bytes.len();
-            request
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .header(reqwest::header::CONTENT_LENGTH, length)
-                .body(reqwest::Body::wrap_stream(guarded_lock_body(
-                    admission.clone(),
-                    action.id.clone(),
-                    bytes,
-                    deadline,
-                    body_submitted.clone(),
-                )))
-        } else {
-            submitted = true;
-            request.json(&body)
-        };
-        let mut response = request.send().await.map_err(|_| ())?;
-        authentication_rejected = matches!(response.status().as_u16(), 401 | 403);
-        if !response.status().is_success()
-            || response
-                .content_length()
-                .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-        {
-            return Err(());
-        }
-        let mut size = 0;
-        while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
-            size += chunk.len();
-            if size > MAX_RESPONSE_BYTES {
-                return Err(());
-            }
-        }
-        if let Some(target) = selected.lock_target() {
-            let admission = lock_admission.as_ref().ok_or(())?;
-            loop {
-                if lock_confirmed(admission, &action.entity, target)? {
-                    return Ok(());
-                }
-                time::sleep(Duration::from_millis(25)).await;
-            }
-        }
-        Ok(())
+    let mut state = Service {
+        client: &client,
+        configuration: &configuration,
+        action: &action,
+        lock_admission: lock_admission.as_ref(),
+        deadline,
+        body_submitted: &body_submitted,
+        authentication_rejected: false,
+        submitted: false,
     };
-    let success = completed_before_deadline(deadline, operation).await;
+    let success = completed_before_deadline(deadline, state.operation(body)).await;
     // Serialize the terminal outcome with a transport-owned body: after this
     // revocation a no-submission result cannot be followed by body commitment.
     drop(body_permit);
     Completed {
         response: if success {
             json!({"type":"action_result","request_id":request_id,"value":{}})
-        } else if !submitted && !body_submitted.load(Ordering::Acquire) {
+        } else if !state.submitted && !body_submitted.load(Ordering::Acquire) {
             error(&request_id, "unavailable", "The current Home Assistant state could not be read; no service operation was submitted.")
         } else {
             // Errors can arrive after HA accepted a write. Never infer that a
             // transport error, deadline or non-success response means no effect.
             unknown(&request_id)
         },
-        authentication_rejected,
+        authentication_rejected: state.authentication_rejected,
     }
 }
 

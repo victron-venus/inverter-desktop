@@ -150,38 +150,171 @@ fn identifier(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn validate(views: &[Presentation], items: &[DashboardContribution]) -> Result<(), String> {
-    if views.len() > 96 {
-        return Err("Too many plugin presentations".into());
-    }
-    let mut ids = HashSet::new();
-    let item = |id: &str| {
-        items
+struct Validation<'a> {
+    items: &'a [DashboardContribution],
+    ids: HashSet<&'a str>,
+}
+
+impl<'a> Validation<'a> {
+    fn item(&self, id: &str) -> Result<&'a DashboardContribution, String> {
+        self.items
             .iter()
             .find(|v| v.id() == id)
             .ok_or_else(|| "Unknown presentation reference".to_string())
-    };
-    let action = |id: &str| -> Result<(), String> {
-        if !matches!(item(id)?, DashboardContribution::Action { .. }) {
+    }
+
+    fn action(&self, id: &str) -> Result<(), String> {
+        if !matches!(self.item(id)?, DashboardContribution::Action { .. }) {
             return Err("Invalid presentation action reference".into());
         }
         Ok(())
-    };
-    let actions = |refs: &[ActionReference]| -> Result<(), String> {
+    }
+
+    fn actions(&self, refs: &[ActionReference]) -> Result<(), String> {
         if refs.len() > 4 {
             return Err("Too many presentation actions".into());
         }
         for reference in refs {
             bounded(&reference.label, 128)?;
-            action(&reference.id)?;
+            self.action(&reference.id)?;
         }
         Ok(())
-    };
-    let sidebar = |surface: &Surface| -> Result<(), String> {
+    }
+
+    fn sidebar(&self, surface: &Surface) -> Result<(), String> {
         if *surface != Surface::Sidebar {
             return Err("Invalid presentation surface".into());
         }
         Ok(())
+    }
+
+    fn lock_state(
+        &self,
+        lock_state: &Option<LockState>,
+        state_id: &Option<String>,
+        state: &ControlState,
+        reference: &Option<String>,
+    ) -> Result<(), String> {
+        if lock_state.is_none() && state_id.is_none() {
+            return Ok(());
+        }
+        let (Some(lock_state), Some(state_id)) = (lock_state, state_id) else {
+            return Err("Incomplete lock state presentation".into());
+        };
+        identifier(state_id)?;
+        if !matches!(
+            self.item(state_id)?,
+            DashboardContribution::Text { .. } | DashboardContribution::Status { .. }
+        ) {
+            return Err("Invalid lock state reference".into());
+        }
+        let expected = match lock_state {
+            LockState::Locked => ControlState::On,
+            LockState::Unlocked => ControlState::Off,
+            _ => ControlState::Unavailable,
+        };
+        if *state != expected || (expected == ControlState::Unavailable && reference.is_some()) {
+            return Err("Invalid lock control state".into());
+        }
+        if let Some(reference) = reference {
+            if !matches!(self.item(reference)?, DashboardContribution::Action { state_id: Some(action_state), .. } if action_state == state_id)
+            {
+                return Err("Invalid lock action state reference".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn control(
+        &self,
+        surface: &Surface,
+        state: &ControlState,
+        lock_state: &Option<LockState>,
+        state_id: &Option<String>,
+        reference: &Option<String>,
+    ) -> Result<(), String> {
+        if *surface == Surface::Sidebar {
+            return Err("Invalid control surface".into());
+        }
+        if let Some(reference) = reference {
+            self.action(reference)?;
+        }
+        self.lock_state(lock_state, state_id, state, reference)
+    }
+
+    fn group(&self, surface: &Surface, rows: &[Row]) -> Result<(), String> {
+        self.sidebar(surface)?;
+        if rows.len() > 64 {
+            return Err("Too many presentation rows".into());
+        }
+        let mut rows_seen = HashSet::new();
+        for row in rows {
+            identifier(&row.id)?;
+            if !rows_seen.insert(&row.id) {
+                return Err("Duplicate presentation row".into());
+            }
+            bounded(&row.title, 128)?;
+            if matches!(
+                self.item(&row.value)?,
+                DashboardContribution::Action { .. } | DashboardContribution::NumberInput { .. }
+            ) {
+                return Err("Invalid presentation value reference".into());
+            }
+            self.actions(&row.actions)?;
+            if let Some(input) = &row.input {
+                if !matches!(self.item(input)?, DashboardContribution::NumberInput { .. }) {
+                    return Err("Invalid presentation input reference".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn summary(
+        &self,
+        surface: &Surface,
+        text: &str,
+        refs: &[ActionReference],
+    ) -> Result<(), String> {
+        self.sidebar(surface)?;
+        bounded(text, 256)?;
+        self.actions(refs)
+    }
+
+    fn weather(
+        &self,
+        surface: &Surface,
+        condition: &str,
+        temperature: &str,
+        unit: &str,
+        forecast: &[Forecast],
+    ) -> Result<(), String> {
+        self.sidebar(surface)?;
+        bounded(condition, 128)?;
+        bounded(temperature, 32)?;
+        bounded(unit, 32)?;
+        if forecast.len() > 5 {
+            return Err("Too many forecast periods".into());
+        }
+        for period in forecast {
+            bounded(&period.datetime, 64)?;
+            bounded(&period.condition, 128)?;
+            bounded(&period.temperature, 32)?;
+            if let Some(low) = &period.templow {
+                bounded(low, 32)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn validate(views: &[Presentation], items: &[DashboardContribution]) -> Result<(), String> {
+    if views.len() > 96 {
+        return Err("Too many plugin presentations".into());
+    }
+    let mut validation = Validation {
+        items,
+        ids: HashSet::new(),
     };
     for view in views {
         let (id, title) = match view {
@@ -193,92 +326,25 @@ pub fn validate(views: &[Presentation], items: &[DashboardContribution]) -> Resu
         };
         identifier(id)?;
         bounded(title, 128)?;
-        if !ids.insert(id) {
+        if !validation.ids.insert(id) {
             return Err("Duplicate plugin presentation identity".into());
         }
         match view {
             Presentation::Control {
                 surface,
-                action: reference,
                 state,
                 lock_state,
                 state_id,
+                action: reference,
                 ..
-            } => {
-                if *surface == Surface::Sidebar {
-                    return Err("Invalid control surface".into());
-                }
-                if let Some(reference) = reference {
-                    action(reference)?;
-                }
-                match (lock_state, state_id) {
-                    (None, None) => {}
-                    (Some(lock_state), Some(state_id)) => {
-                        identifier(state_id)?;
-                        if !matches!(
-                            item(state_id)?,
-                            DashboardContribution::Text { .. }
-                                | DashboardContribution::Status { .. }
-                        ) {
-                            return Err("Invalid lock state reference".into());
-                        }
-                        let expected = match lock_state {
-                            LockState::Locked => ControlState::On,
-                            LockState::Unlocked => ControlState::Off,
-                            _ => ControlState::Unavailable,
-                        };
-                        if *state != expected
-                            || (expected == ControlState::Unavailable && reference.is_some())
-                        {
-                            return Err("Invalid lock control state".into());
-                        }
-                        if let Some(reference) = reference {
-                            if !matches!(item(reference)?, DashboardContribution::Action { state_id: Some(action_state), .. } if action_state == state_id)
-                            {
-                                return Err("Invalid lock action state reference".into());
-                            }
-                        }
-                    }
-                    _ => return Err("Incomplete lock state presentation".into()),
-                }
-            }
-            Presentation::Group { surface, rows, .. } => {
-                sidebar(surface)?;
-                if rows.len() > 64 {
-                    return Err("Too many presentation rows".into());
-                }
-                let mut rows_seen = HashSet::new();
-                for row in rows {
-                    identifier(&row.id)?;
-                    if !rows_seen.insert(&row.id) {
-                        return Err("Duplicate presentation row".into());
-                    }
-                    bounded(&row.title, 128)?;
-                    if matches!(
-                        item(&row.value)?,
-                        DashboardContribution::Action { .. }
-                            | DashboardContribution::NumberInput { .. }
-                    ) {
-                        return Err("Invalid presentation value reference".into());
-                    }
-                    actions(&row.actions)?;
-                    if let Some(input) = &row.input {
-                        if !matches!(item(input)?, DashboardContribution::NumberInput { .. }) {
-                            return Err("Invalid presentation input reference".into());
-                        }
-                    }
-                }
-            }
+            } => validation.control(surface, state, lock_state, state_id, reference)?,
+            Presentation::Group { surface, rows, .. } => validation.group(surface, rows)?,
             Presentation::Summary {
                 surface,
                 text,
                 actions: refs,
                 ..
-            } => {
-                sidebar(surface)?;
-                bounded(text, 256)?;
-                actions(refs)?;
-            }
+            } => validation.summary(surface, text, refs)?,
             Presentation::Weather {
                 surface,
                 condition,
@@ -286,23 +352,7 @@ pub fn validate(views: &[Presentation], items: &[DashboardContribution]) -> Resu
                 unit,
                 forecast,
                 ..
-            } => {
-                sidebar(surface)?;
-                bounded(condition, 128)?;
-                bounded(temperature, 32)?;
-                bounded(unit, 32)?;
-                if forecast.len() > 5 {
-                    return Err("Too many forecast periods".into());
-                }
-                for period in forecast {
-                    bounded(&period.datetime, 64)?;
-                    bounded(&period.condition, 128)?;
-                    bounded(&period.temperature, 32)?;
-                    if let Some(low) = &period.templow {
-                        bounded(low, 32)?;
-                    }
-                }
-            }
+            } => validation.weather(surface, condition, temperature, unit, forecast)?,
             Presentation::Connection { .. } => {}
         }
     }

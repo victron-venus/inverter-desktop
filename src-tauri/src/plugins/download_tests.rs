@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    download_archive, download_with_policy, redirect_url, source_url, validate_declarations,
+    DesktopPluginConfig, DownloadPolicy, Duration, Url, DESKTOP_TARGETS, MAX_DECLARATIONS,
+};
 use crate::plugin_config::DesktopPluginArtifact;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

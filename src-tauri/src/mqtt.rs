@@ -1359,6 +1359,164 @@ impl Drop for MqttClient {
     }
 }
 
+/// Owned handles used by the blocking rumqttc event loop.
+struct ConnectionLoop {
+    client: Client,
+    portal_id: Arc<Mutex<Option<String>>>,
+    active_portal: Option<String>,
+    shutdown: Arc<Shutdown>,
+    connection_shutdown: Arc<Shutdown>,
+    state: Arc<Mutex<InverterState>>,
+    app_handle: Option<SessionAppHandle>,
+    water_instances: Option<(Option<u32>, Option<u32>, Option<u32>)>,
+    ev_instances: Option<(Option<u32>, Option<u32>)>,
+    notifications: Arc<Mutex<NotificationState>>,
+    alarms: Arc<Mutex<HashMap<String, u8>>>,
+    platform_notifs: Arc<Mutex<HashMap<u32, PlatformNotifSlot>>>,
+    platform_notifs_seen: Arc<std::sync::atomic::AtomicBool>,
+    cerbo_devices: Arc<Mutex<CerboDevices>>,
+    ev_cache: Arc<Mutex<EvCache>>,
+    status_event: String,
+    emitter: Arc<StateEmitter>,
+}
+
+impl ConnectionLoop {
+    fn run(
+        mut self,
+        mut connection: rumqttc::Connection,
+    ) -> Result<MqttLoopOutcome, MqttLoopError> {
+        let mut ever_connected = false;
+        // NOTE: use tokio net (async) instead of blocking rumqttc sync iter.
+        // Since rumqttc's AsyncClient/disconnection requires refactor, keep
+        // spawn_blocking for backward compat but treat EOF as reconnect signal.
+        for event in connection.iter() {
+            if self.shutdown.is_stopped() {
+                break;
+            }
+            match event {
+                Ok(rumqttc::Event::Incoming(Packet::Publish(publish))) => {
+                    self.handle_publish(&publish)
+                }
+                Ok(rumqttc::Event::Incoming(Packet::ConnAck(_))) => {
+                    ever_connected = true;
+                    self.emit_status(true);
+                }
+                Ok(rumqttc::Event::Incoming(_)) => {}
+                Err(e) => {
+                    log::error!("MQTT error: {:?}", e);
+                    // Clear command status before observers can retry after
+                    // the disconnect event, including the IPC getter.
+                    MqttClient::invalidate_connection_state(&self.state);
+                    self.emit_status(false);
+                    return Ok(MqttLoopOutcome::failed(ever_connected, e.into()));
+                }
+                _ => {}
+            }
+        }
+        Ok(MqttLoopOutcome {
+            ever_connected,
+            error: None,
+        })
+    }
+
+    fn emit_status(&self, connected: bool) {
+        if let Some(ref handle) = self.app_handle {
+            self.shutdown.while_running(|| {
+                let _ = handle.emit(&self.status_event, connected);
+            });
+        }
+    }
+
+    fn handle_publish(&mut self, publish: &rumqttc::Publish) {
+        let topic = String::from_utf8_lossy(&publish.topic).to_string();
+        let payload = String::from_utf8(publish.payload.to_vec()).unwrap_or_else(|_| String::new());
+
+        // Portal discovered at runtime via the retained inverter/portal
+        // topic (inverter-control publishes it when no ID is configured).
+        if topic == "inverter/portal" {
+            self.handle_portal_discovery(payload.trim());
+            return;
+        }
+
+        self.shutdown.while_running(|| {
+            MqttClient::handle_message(
+                &topic,
+                &payload,
+                publish.retain,
+                &self.state,
+                &self.app_handle,
+                &self.water_instances,
+                &self.ev_instances,
+                &self.notifications,
+                &self.alarms,
+                &self.platform_notifs,
+                &self.platform_notifs_seen,
+                &self.cerbo_devices,
+                &self.ev_cache,
+                &self.emitter,
+            );
+        });
+    }
+
+    fn handle_portal_discovery(&mut self, id: &str) {
+        if id.is_empty() || self.active_portal.as_deref() == Some(id) {
+            return;
+        }
+        log::info!("Discovered Cerbo portal ID {}", id);
+        let id = id.to_string();
+        self.active_portal = Some(id.clone());
+        if let Ok(mut g) = self.portal_id.lock() {
+            *g = Some(id.clone());
+        }
+        MqttClient::subscribe_portal_topics(&self.client, &id);
+        MqttClient::spawn_keepalive(
+            self.client.clone(),
+            id,
+            self.shutdown.clone(),
+            self.connection_shutdown.clone(),
+        );
+    }
+}
+
+/// Cerbo-owned live tiles that daemon telemetry must never overwrite.
+#[derive(Default)]
+struct CerboOwnership {
+    has_shunt: bool,
+    owns_vebus_mode: bool,
+    owns_chargers: bool,
+    owns_pv: bool,
+    owns_batteries: bool,
+    owns_solar: bool,
+    has_acloads: bool,
+}
+
+impl CerboOwnership {
+    fn detect(cerbo: Option<&Arc<Mutex<CerboDevices>>>) -> Self {
+        let Some(cerbo) = cerbo else {
+            return Self::default();
+        };
+        let Ok(devices) = cerbo.lock() else {
+            return Self::default();
+        };
+        Self {
+            has_shunt: devices.has_shunt(),
+            owns_vebus_mode: devices.owns_vebus_mode(),
+            owns_chargers: devices.owns_chargers(),
+            owns_pv: devices.owns_pv(),
+            owns_batteries: devices.owns_batteries(),
+            owns_solar: devices.owns_solar(),
+            has_acloads: !devices.acloads.is_empty(),
+        }
+    }
+}
+
+/// Move `src` into `dst` when the incoming message carried a value.
+fn merge_opt<T>(dst: &mut Option<T>, src: &mut Option<T>) {
+    if let Some(value) = src.take() {
+        *dst = Some(value);
+    }
+}
+
 impl MqttClient {
     pub fn new(
         host: String,
@@ -1582,6 +1740,56 @@ impl MqttClient {
         Ok(())
     }
 
+    /// Apply username/password credentials when both are configured.
+    fn apply_credentials(
+        options: &mut MqttOptions,
+        username: &Option<String>,
+        password: &Option<String>,
+    ) {
+        let (Some(user), Some(pass)) = (username, password) else {
+            return;
+        };
+        if user.is_empty() || pass.is_empty() {
+            return;
+        }
+        options.set_credentials(user, pass.clone());
+    }
+
+    /// Subscribe the configured portal topics and start its keepalive.
+    fn bootstrap_portal(
+        client: &Client,
+        portal_id: &Arc<Mutex<Option<String>>>,
+        shutdown: &Arc<Shutdown>,
+        connection_shutdown: &Arc<Shutdown>,
+    ) -> Option<String> {
+        let guard = portal_id.lock().ok()?;
+        let id = guard.as_deref().filter(|s| !s.is_empty())?.to_string();
+        Self::subscribe_portal_topics(client, &id);
+        Self::spawn_keepalive(
+            client.clone(),
+            id.clone(),
+            shutdown.clone(),
+            connection_shutdown.clone(),
+        );
+        Some(id)
+    }
+
+    /// Store the connected client so publish_command can use it.
+    fn install_client_slot(
+        client_slot: &Arc<Mutex<Option<Client>>>,
+        shutdown: &Arc<Shutdown>,
+        client: &Client,
+    ) -> bool {
+        let Ok(mut slot) = client_slot.lock() else {
+            return true;
+        };
+        if shutdown.is_stopped() {
+            return false;
+        }
+        *slot = Some(client.clone());
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_mqtt_loop(
         host: &str,
@@ -1618,21 +1826,11 @@ impl MqttClient {
         mqttoptions.set_max_packet_size(1024 * 1024, 128 * 1024);
         mqttoptions.set_transport(transport);
         mqttoptions.set_keep_alive(keepalive_secs as u16);
+        Self::apply_credentials(&mut mqttoptions, username, password);
 
-        if let (Some(u), Some(p)) = (username, password) {
-            if !u.is_empty() && !p.is_empty() {
-                mqttoptions.set_credentials(u, p.clone());
-            }
-        }
-
-        let (client, mut connection) = Client::builder(mqttoptions).capacity(queue_cap).build();
-
-        // Store the connected client so publish_command can use it.
-        if let Ok(mut slot) = client_slot.lock() {
-            if shutdown.is_stopped() {
-                return Ok(MqttLoopOutcome::default());
-            }
-            *slot = Some(client.clone());
+        let (client, connection) = Client::builder(mqttoptions).capacity(queue_cap).build();
+        if !Self::install_client_slot(&client_slot, &shutdown, &client) {
+            return Ok(MqttLoopOutcome::default());
         }
 
         // Subscribe to topics using QoS 1 (AtLeastOnce)
@@ -1644,120 +1842,29 @@ impl MqttClient {
         client.subscribe("inverter/portal", QoS::AtLeastOnce)?;
 
         // Victron alarms + dbus-pump water topics for a configured portal
-        let mut active_portal: Option<String> = None;
-        if let Ok(guard) = portal_id.lock() {
-            if let Some(id) = guard.as_deref().filter(|s| !s.is_empty()) {
-                Self::subscribe_portal_topics(&client, id);
-                Self::spawn_keepalive(
-                    client.clone(),
-                    id.to_string(),
-                    shutdown.clone(),
-                    connection_shutdown.clone(),
-                );
-                active_portal = Some(id.to_string());
-            }
-        }
+        let active_portal =
+            Self::bootstrap_portal(&client, &portal_id, &shutdown, &connection_shutdown);
 
-        // NOTE: use tokio net (async) instead of blocking rumqttc sync iter.
-        // Since rumqttc's AsyncClient/disconnection requires refactor, keep
-        // spawn_blocking for backward compat but treat EOF as reconnect signal.
-        let state_c = state.clone();
-        let app_c = app_handle.clone();
-        let water_c = water_instances;
-        let ev_c = ev_instances;
-        let notif_c = notifications.clone();
-        let alarms_c = alarms.clone();
-        let platform_notifs_c = platform_notifs.clone();
-        let platform_notifs_seen_c = platform_notifs_seen.clone();
-        let portal_id_c = portal_id.clone();
-        let cerbo_devices: Arc<Mutex<CerboDevices>> = Arc::new(Mutex::new(CerboDevices::default()));
-        let cerbo_c = cerbo_devices.clone();
-        let ev_cache_c = ev_cache.clone();
-        let se = status_event.to_string();
-        let outer_shutdown = shutdown.clone();
-        let con_result = tokio::task::spawn_blocking(move || {
-            // Portal discovered at runtime via the retained inverter/portal
-            // topic (inverter-control publishes it when no ID is configured).
-            let mut ever_connected = false;
-            for event in connection.iter() {
-                if shutdown.is_stopped() {
-                    break;
-                }
-                match event {
-                    Ok(rumqttc::Event::Incoming(rumqttc::Packet::Publish(publish))) => {
-                        // Use closures instead of closures capturing vars below
-                        let topic = String::from_utf8_lossy(&publish.topic).to_string();
-                        let payload = String::from_utf8(publish.payload.to_vec())
-                            .unwrap_or_else(|_| String::new());
-
-                        if topic == "inverter/portal" {
-                            let id = payload.trim().to_string();
-                            if !id.is_empty() && active_portal.as_deref() != Some(id.as_str()) {
-                                log::info!("Discovered Cerbo portal ID {}", id);
-                                active_portal = Some(id.clone());
-                                if let Ok(mut g) = portal_id_c.lock() {
-                                    *g = Some(id.clone());
-                                }
-                                Self::subscribe_portal_topics(&client, &id);
-                                Self::spawn_keepalive(
-                                    client.clone(),
-                                    id,
-                                    shutdown.clone(),
-                                    connection_shutdown.clone(),
-                                );
-                            }
-                            continue;
-                        }
-
-                        shutdown.while_running(|| {
-                            Self::handle_message(
-                                &topic,
-                                &payload,
-                                publish.retain,
-                                &state_c,
-                                &app_c,
-                                &water_c,
-                                &ev_c,
-                                &notif_c,
-                                &alarms_c,
-                                &platform_notifs_c,
-                                &platform_notifs_seen_c,
-                                &cerbo_c,
-                                &ev_cache_c,
-                                &emitter,
-                            )
-                        });
-                    }
-                    Ok(rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_))) => {
-                        ever_connected = true;
-                        if let Some(ref handle) = app_c {
-                            shutdown.while_running(|| {
-                                let _ = handle.emit(&se, true);
-                            });
-                        }
-                    }
-                    Ok(rumqttc::Event::Incoming(_)) => {}
-                    Err(e) => {
-                        log::error!("MQTT error: {:?}", e);
-                        // Clear command status before observers can retry after
-                        // the disconnect event, including the IPC getter.
-                        Self::invalidate_connection_state(&state_c);
-                        if let Some(ref handle) = app_c {
-                            shutdown.while_running(|| {
-                                let _ = handle.emit(&se, false);
-                            });
-                        }
-                        return Ok(MqttLoopOutcome::failed(ever_connected, e.into()));
-                    }
-                    _ => {}
-                }
-            }
-            Ok::<MqttLoopOutcome, MqttLoopError>(MqttLoopOutcome {
-                ever_connected,
-                error: None,
-            })
-        })
-        .await;
+        let connection_loop = ConnectionLoop {
+            client,
+            portal_id,
+            active_portal,
+            shutdown: shutdown.clone(),
+            connection_shutdown,
+            state: state.clone(),
+            app_handle: app_handle.clone(),
+            water_instances,
+            ev_instances,
+            notifications,
+            alarms,
+            platform_notifs,
+            platform_notifs_seen,
+            cerbo_devices: Arc::new(Mutex::new(CerboDevices::default())),
+            ev_cache,
+            status_event: status_event.to_string(),
+            emitter: emitter.clone(),
+        };
+        let con_result = tokio::task::spawn_blocking(move || connection_loop.run(connection)).await;
 
         let outcome = match con_result {
             Ok(Ok(v)) => v,
@@ -1767,9 +1874,9 @@ impl MqttClient {
 
         // A finished connection cannot retain command readiness while waiting.
         Self::invalidate_connection_state(&state);
-        if outcome.error.is_none() && !outer_shutdown.is_stopped() {
+        if outcome.error.is_none() && !shutdown.is_stopped() {
             if let Some(ref handle) = app_handle {
-                outer_shutdown.while_running(|| {
+                shutdown.while_running(|| {
                     let _ = handle.emit(status_event, false);
                 });
             }
@@ -1852,6 +1959,475 @@ impl MqttClient {
         })
     }
 
+    /// Lock state, overlay discovered GX devices and return the merged snapshot.
+    fn merged_snapshot(
+        state: &Arc<Mutex<InverterState>>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+    ) -> Option<InverterState> {
+        let mut guard = state.lock().ok()?;
+        if let Ok(d) = cerbo_devices.lock() {
+            Self::apply_cerbo_to_state(&d, &mut guard);
+        }
+        Some(guard.clone())
+    }
+
+    /// Overlay discovered GX devices onto state and emit the merged snapshot.
+    fn emit_merged_snapshot(
+        state: &Arc<Mutex<InverterState>>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        app_handle: &Option<SessionAppHandle>,
+        emitter: &Arc<StateEmitter>,
+    ) -> bool {
+        let Some(snapshot) = Self::merged_snapshot(state, cerbo_devices) else {
+            return false;
+        };
+        emitter.emit(app_handle, &snapshot, false);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_state_message(
+        payload: &str,
+        retained: bool,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
+        notifications: &Arc<Mutex<NotificationState>>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        ev_cache: &Arc<Mutex<EvCache>>,
+        emitter: &Arc<StateEmitter>,
+    ) {
+        match serde_json::from_str::<RawInverterState>(payload) {
+            Ok(mut raw) => {
+                raw.ess_mode_retained = retained;
+                raw.resolve_short_battery_keys();
+                Self::process_state_update(
+                    raw,
+                    state.clone(),
+                    app_handle.clone(),
+                    notifications.clone(),
+                    Some(cerbo_devices.clone()),
+                    ev_cache.clone(),
+                    emitter,
+                );
+                // Log Cerbo-derived live tiles after merge, not raw daemon gt/tt/soc.
+                if let Ok(guard) = state.lock() {
+                    note_inverter_state_recv(&guard);
+                }
+            }
+            Err(e) => {
+                log::warn!(
+                    "Bad inverter/state payload ({} bytes): {}",
+                    payload.len(),
+                    e
+                );
+            }
+        }
+    }
+
+    fn handle_setpoint_override_message(
+        payload: &str,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
+    ) {
+        match serde_json::from_str::<SetpointOverrideStatus>(payload) {
+            Ok(status) => {
+                if let Ok(mut guard) = state.lock() {
+                    guard.setpoint_override = Some(status.clone());
+                }
+                if let Some(handle) = app_handle {
+                    let _ = handle.emit("setpoint-override-update", &status);
+                }
+            }
+            Err(error) => log::warn!("Invalid inverter-control override status: {error}"),
+        }
+    }
+
+    fn handle_notification_message(
+        topic: &str,
+        payload: &str,
+        app_handle: &Option<SessionAppHandle>,
+    ) {
+        match serde_json::from_str::<MqttNotification>(payload) {
+            Ok(notification) => {
+                if let Some(handle) = app_handle {
+                    let _ = handle.emit("mqtt-notification", &notification);
+                    // Mirror to OS notification like local alerts
+                    let _ = handle
+                        .notification()
+                        .builder()
+                        .title(&notification.title)
+                        .body(&notification.body)
+                        .show();
+                }
+            }
+            Err(e) => log::warn!("Bad notification payload on {}: {}", topic, e),
+        }
+    }
+
+    /// Resolve the configured/active water instances from discovered devices.
+    fn active_water_instances(
+        water_instances: &Option<(Option<u32>, Option<u32>, Option<u32>)>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+    ) -> (Option<u32>, Option<u32>, Option<u32>) {
+        let d = cerbo_devices.lock().ok();
+        let (pref_tank, pref_pump, pref_valve) = match water_instances {
+            Some((t, p, v)) => (*t, *p, *v),
+            None => (None, None, None),
+        };
+        let active_tank = d
+            .as_ref()
+            .map(|dev| Self::resolve_active_instance(pref_tank, &dev.tanks))
+            .unwrap_or(pref_tank);
+        let active_pump = d
+            .as_ref()
+            .map(|dev| Self::resolve_active_instance(pref_pump, &dev.pumps))
+            .unwrap_or(pref_pump);
+        let active_valve = d
+            .as_ref()
+            .map(|dev| {
+                // Prefer configured valve; else first pump that is not the active pump.
+                if let Some(v) = pref_valve {
+                    if dev.pumps.is_empty() || dev.pumps.contains_key(&v) {
+                        return Some(v);
+                    }
+                }
+                dev.pumps.keys().copied().find(|i| Some(*i) != active_pump)
+            })
+            .unwrap_or(pref_valve);
+        (active_tank, active_pump, active_valve)
+    }
+
+    /// Apply a tank/pump value when the instance is the active selection.
+    fn apply_water_value(
+        kind: &str,
+        path: &str,
+        inst: u32,
+        payload: &str,
+        water_instances: &Option<(Option<u32>, Option<u32>, Option<u32>)>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        state: &Arc<Mutex<InverterState>>,
+    ) -> bool {
+        if !matches!(path, "Level" | "State" | "Mode") {
+            return false;
+        }
+        let Some(value) = Self::parse_cerbo_value(payload) else {
+            return false;
+        };
+        let (active_tank, active_pump, active_valve) =
+            Self::active_water_instances(water_instances, cerbo_devices);
+        let Ok(mut guard) = state.lock() else {
+            return false;
+        };
+        match (kind, path, inst) {
+            ("tank", "Level", i) if Some(i) == active_tank => {
+                guard.water_level = Some(value);
+                true
+            }
+            ("pump", "State", i) if Some(i) == active_pump => {
+                guard.pump_switch = Some(value >= 0.5);
+                true
+            }
+            ("pump", "State", i) if Some(i) == active_valve => {
+                guard.water_valve = Some(value >= 0.5);
+                true
+            }
+            ("pump", "Mode", i) if Some(i) == active_pump => {
+                guard.water_pump_mode = Some(value as u8);
+                true
+            }
+            ("pump", "Mode", i) if Some(i) == active_valve => {
+                guard.water_valve_mode = Some(value as u8);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Apply a Soc/Power value for the active EV or EV charger selection.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_ev_value(
+        kind: &str,
+        path: &str,
+        inst: u32,
+        payload: &str,
+        ev_instances: &Option<(Option<u32>, Option<u32>)>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        state: &Arc<Mutex<InverterState>>,
+        ev_cache: &Arc<Mutex<EvCache>>,
+    ) -> bool {
+        if !matches!(path, "Soc" | "Ac/Power") {
+            return false;
+        }
+        let Some(value) = Self::parse_cerbo_value(payload) else {
+            return false;
+        };
+        let effective = {
+            let d = cerbo_devices.lock().ok();
+            let ev_pref = ev_instances.as_ref().and_then(|(e, _)| *e);
+            let evc_pref = ev_instances.as_ref().and_then(|(_, c)| *c);
+            let active_ev = d
+                .as_ref()
+                .map(|dev| Self::resolve_active_instance(ev_pref, &dev.evs))
+                .unwrap_or(ev_pref);
+            let active_evc = d
+                .as_ref()
+                .map(|dev| Self::resolve_active_instance(evc_pref, &dev.evchargers))
+                .unwrap_or(evc_pref);
+            (active_ev, active_evc)
+        };
+        let (mut guard, mut cache) = match (state.lock(), ev_cache.lock()) {
+            (Ok(g), Ok(c)) => (g, c),
+            _ => return false,
+        };
+        Self::apply_ev_message(
+            &mut guard,
+            &mut cache,
+            kind,
+            inst,
+            path,
+            value,
+            &Some(effective),
+        )
+        .is_some()
+    }
+
+    /// Handle N/<portal>/<kind>/<inst>/<path> for discovered GX battery/MPPT devices.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_device_message(
+        kind: &str,
+        inst: u32,
+        path: &str,
+        payload: &str,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
+        alarms: &Arc<Mutex<HashMap<String, u8>>>,
+        platform_notifs: &Arc<Mutex<HashMap<u32, PlatformNotifSlot>>>,
+        platform_notifs_seen: &Arc<std::sync::atomic::AtomicBool>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        emitter: &Arc<StateEmitter>,
+    ) {
+        let applied = cerbo_devices
+            .lock()
+            .ok()
+            .map(|mut d| {
+                d.sweep_stale();
+                Self::apply_device_message(&mut d, kind, inst, path, payload)
+            })
+            .unwrap_or(false);
+        if !applied {
+            return;
+        }
+        Self::emit_merged_snapshot(state, cerbo_devices, app_handle, emitter);
+        if kind == "battery" && Self::is_battery_cell_path(path) {
+            Self::reemit_platform_notifications_with_cell_detail(
+                platform_notifs,
+                cerbo_devices,
+                app_handle,
+            );
+            Self::reemit_alarm_notifications_with_cell_detail(
+                alarms,
+                platform_notifs_seen,
+                cerbo_devices,
+                app_handle,
+            );
+        }
+    }
+
+    /// Handle N/<portal>/tank|pump/<inst>/<path> from dbus-pump on the GX.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_water_message(
+        kind: &str,
+        inst: u32,
+        path: &str,
+        payload: &str,
+        water_instances: &Option<(Option<u32>, Option<u32>, Option<u32>)>,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        emitter: &Arc<StateEmitter>,
+    ) {
+        // Always discover every instance; apply Level/State/Mode only for the
+        // active (preferred-if-still-present, else first-found) selection.
+        let discovered = cerbo_devices
+            .lock()
+            .ok()
+            .map(|mut d| {
+                d.sweep_stale();
+                Self::apply_named_discovery(&mut d, kind, inst, path, payload);
+                true
+            })
+            .unwrap_or(false);
+        let applied_value = Self::apply_water_value(
+            kind,
+            path,
+            inst,
+            payload,
+            water_instances,
+            cerbo_devices,
+            state,
+        );
+        if discovered || applied_value {
+            Self::emit_merged_snapshot(state, cerbo_devices, app_handle, emitter);
+        }
+    }
+
+    /// Handle N/<portal>/ev|evcharger/<inst>/<path> from dbus-ev on the GX.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_ev_message(
+        kind: &str,
+        inst: u32,
+        path: &str,
+        payload: &str,
+        ev_instances: &Option<(Option<u32>, Option<u32>)>,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        ev_cache: &Arc<Mutex<EvCache>>,
+        emitter: &Arc<StateEmitter>,
+    ) {
+        // Discover every instance; apply Soc/Power only for the active selection.
+        let _ = cerbo_devices.lock().ok().map(|mut d| {
+            d.sweep_stale();
+            Self::apply_named_discovery(&mut d, kind, inst, path, payload);
+        });
+        let applied = Self::apply_ev_value(
+            kind,
+            path,
+            inst,
+            payload,
+            ev_instances,
+            cerbo_devices,
+            state,
+            ev_cache,
+        );
+        // Always refresh discovered list onto state when we saw a topic.
+        let Some(snapshot) = Self::merged_snapshot(state, cerbo_devices) else {
+            return;
+        };
+        if applied
+            || snapshot
+                .discovered_water_ev
+                .as_ref()
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+        {
+            emitter.emit(app_handle, &snapshot, false);
+        }
+    }
+
+    /// Handle N/<portal>/acload/<inst>/<path> active-load telemetry.
+    fn handle_acload_message(
+        inst: u32,
+        path: &str,
+        payload: &str,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        emitter: &Arc<StateEmitter>,
+    ) {
+        // Cache under CerboDevices (stable instance key); overlay onto
+        // state.loads / state.load_names so daemon merges cannot rename.
+        let applied = cerbo_devices
+            .lock()
+            .ok()
+            .map(|mut d| {
+                d.sweep_stale();
+                Self::apply_acload_message(&mut d, inst, path, payload)
+            })
+            .unwrap_or(false);
+        if applied {
+            Self::emit_merged_snapshot(state, cerbo_devices, app_handle, emitter);
+        }
+    }
+
+    /// Dispatch a topic under the Cerbo portal namespace (N/...).
+    #[allow(clippy::too_many_arguments)]
+    fn handle_portal_message(
+        topic: &str,
+        payload: &str,
+        retained: bool,
+        water_instances: &Option<(Option<u32>, Option<u32>, Option<u32>)>,
+        ev_instances: &Option<(Option<u32>, Option<u32>)>,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
+        alarms: &Arc<Mutex<HashMap<String, u8>>>,
+        platform_notifs: &Arc<Mutex<HashMap<u32, PlatformNotifSlot>>>,
+        platform_notifs_seen: &Arc<std::sync::atomic::AtomicBool>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        ev_cache: &Arc<Mutex<EvCache>>,
+        emitter: &Arc<StateEmitter>,
+    ) {
+        if topic.contains("/platform/") && topic.contains("/Notifications/") {
+            Self::handle_platform_notification_message(
+                topic,
+                payload,
+                platform_notifs,
+                platform_notifs_seen,
+                cerbo_devices,
+                app_handle,
+            );
+        } else if topic.contains("/Alarms/") {
+            Self::handle_alarm_message(
+                topic,
+                payload,
+                retained,
+                alarms,
+                platform_notifs_seen,
+                cerbo_devices,
+                app_handle,
+            );
+        } else if let Some((kind, inst, path)) = Self::parse_device_topic(topic) {
+            Self::handle_device_message(
+                kind,
+                inst,
+                path,
+                payload,
+                state,
+                app_handle,
+                alarms,
+                platform_notifs,
+                platform_notifs_seen,
+                cerbo_devices,
+                emitter,
+            );
+        } else if let Some((kind, inst, path)) = Self::parse_water_topic(topic) {
+            Self::handle_water_message(
+                kind,
+                inst,
+                path,
+                payload,
+                water_instances,
+                state,
+                app_handle,
+                cerbo_devices,
+                emitter,
+            );
+        } else if let Some((kind, inst, path)) = Self::parse_ev_topic(topic) {
+            Self::handle_ev_message(
+                kind,
+                inst,
+                path,
+                payload,
+                ev_instances,
+                state,
+                app_handle,
+                cerbo_devices,
+                ev_cache,
+                emitter,
+            );
+        } else if let Some((inst, path)) = Self::parse_acload_topic(topic) {
+            Self::handle_acload_message(
+                inst,
+                path,
+                payload,
+                state,
+                app_handle,
+                cerbo_devices,
+                emitter,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_message(
         topic: &str,
@@ -1870,298 +2446,36 @@ impl MqttClient {
         emitter: &Arc<StateEmitter>,
     ) {
         if topic == "inverter/state" {
-            match serde_json::from_str::<RawInverterState>(payload) {
-                Ok(mut raw) => {
-                    raw.ess_mode_retained = retained;
-                    raw.resolve_short_battery_keys();
-                    Self::process_state_update(
-                        raw,
-                        state.clone(),
-                        app_handle.clone(),
-                        notifications.clone(),
-                        Some(cerbo_devices.clone()),
-                        ev_cache.clone(),
-                        emitter,
-                    );
-                    // Log Cerbo-derived live tiles after merge, not raw daemon gt/tt/soc.
-                    if let Ok(guard) = state.lock() {
-                        note_inverter_state_recv(&guard);
-                    }
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Bad inverter/state payload ({} bytes): {}",
-                        payload.len(),
-                        e
-                    );
-                }
-            }
-        } else if topic == "inverter/setpoint_override" {
-            match serde_json::from_str::<SetpointOverrideStatus>(payload) {
-                Ok(status) => {
-                    if let Ok(mut guard) = state.lock() {
-                        guard.setpoint_override = Some(status.clone());
-                    }
-                    if let Some(handle) = app_handle {
-                        let _ = handle.emit("setpoint-override-update", &status);
-                    }
-                }
-                Err(error) => log::warn!("Invalid inverter-control override status: {error}"),
-            }
-        } else if topic == "inverter/notifications" {
-            match serde_json::from_str::<MqttNotification>(payload) {
-                Ok(notification) => {
-                    if let Some(ref handle) = app_handle {
-                        let _ = handle.emit("mqtt-notification", &notification);
-                        // Mirror to OS notification like local alerts
-                        let _ = handle
-                            .notification()
-                            .builder()
-                            .title(&notification.title)
-                            .body(&notification.body)
-                            .show();
-                    }
-                }
-                Err(e) => log::warn!("Bad notification payload on {}: {}", topic, e),
-            }
-        } else if topic.starts_with("N/")
-            && topic.contains("/platform/")
-            && topic.contains("/Notifications/")
-        {
-            Self::handle_platform_notification_message(
-                topic,
+            Self::handle_state_message(
                 payload,
-                platform_notifs,
-                platform_notifs_seen,
-                cerbo_devices,
+                retained,
+                state,
                 app_handle,
+                notifications,
+                cerbo_devices,
+                ev_cache,
+                emitter,
             );
-        } else if topic.starts_with("N/") && topic.contains("/Alarms/") {
-            Self::handle_alarm_message(
+        } else if topic == "inverter/setpoint_override" {
+            Self::handle_setpoint_override_message(payload, state, app_handle);
+        } else if topic == "inverter/notifications" {
+            Self::handle_notification_message(topic, payload, app_handle);
+        } else if topic.starts_with("N/") {
+            Self::handle_portal_message(
                 topic,
                 payload,
                 retained,
+                water_instances,
+                ev_instances,
+                state,
+                app_handle,
                 alarms,
+                platform_notifs,
                 platform_notifs_seen,
                 cerbo_devices,
-                app_handle,
+                ev_cache,
+                emitter,
             );
-        } else if topic.starts_with("N/") && Self::parse_device_topic(topic).is_some() {
-            // Directly discovered GX device value (battery/solarcharger).
-            if let Some((kind, inst, path)) = Self::parse_device_topic(topic) {
-                let applied = cerbo_devices
-                    .lock()
-                    .ok()
-                    .map(|mut d| {
-                        d.sweep_stale();
-                        Self::apply_device_message(&mut d, kind, inst, path, payload)
-                    })
-                    .unwrap_or(false);
-                if applied {
-                    let snapshot = {
-                        let mut guard = match state.lock() {
-                            Ok(g) => g,
-                            Err(_) => return,
-                        };
-                        if let Ok(d) = cerbo_devices.lock() {
-                            Self::apply_cerbo_to_state(&d, &mut guard);
-                        }
-                        guard.clone()
-                    };
-                    emitter.emit(app_handle, &snapshot, false);
-                    if kind == "battery" && Self::is_battery_cell_path(path) {
-                        Self::reemit_platform_notifications_with_cell_detail(
-                            platform_notifs,
-                            cerbo_devices,
-                            app_handle,
-                        );
-                        Self::reemit_alarm_notifications_with_cell_detail(
-                            alarms,
-                            platform_notifs_seen,
-                            cerbo_devices,
-                            app_handle,
-                        );
-                    }
-                }
-            }
-        } else if topic.starts_with("N/") && Self::parse_water_topic(topic).is_some() {
-            // dbus-pump on the GX: N/<portal>/tank/<i>/Level|CustomName|ProductName,
-            // N/<portal>/pump/<i>/State|Mode|CustomName|ProductName.
-            // Always discover every instance; apply Level/State/Mode only for the
-            // active (preferred-if-still-present, else first-found) selection.
-            let Some((kind, inst, path)) = Self::parse_water_topic(topic) else {
-                return;
-            };
-            let discovered = cerbo_devices
-                .lock()
-                .ok()
-                .map(|mut d| {
-                    d.sweep_stale();
-                    Self::apply_named_discovery(&mut d, kind, inst, path, payload);
-                    true
-                })
-                .unwrap_or(false);
-            let mut applied_value = false;
-            if matches!(path, "Level" | "State" | "Mode") {
-                if let Some(value) = Self::parse_cerbo_value(payload) {
-                    let snapshot_prep = {
-                        let d = cerbo_devices.lock().ok();
-                        let (pref_tank, pref_pump, pref_valve) = match water_instances {
-                            Some((t, p, v)) => (*t, *p, *v),
-                            None => (None, None, None),
-                        };
-                        let active_tank = d
-                            .as_ref()
-                            .map(|dev| Self::resolve_active_instance(pref_tank, &dev.tanks))
-                            .unwrap_or(pref_tank);
-                        let active_pump = d
-                            .as_ref()
-                            .map(|dev| Self::resolve_active_instance(pref_pump, &dev.pumps))
-                            .unwrap_or(pref_pump);
-                        let active_valve = d
-                            .as_ref()
-                            .map(|dev| {
-                                // Prefer configured valve; else first pump that is not the active pump.
-                                if let Some(v) = pref_valve {
-                                    if dev.pumps.is_empty() || dev.pumps.contains_key(&v) {
-                                        return Some(v);
-                                    }
-                                }
-                                dev.pumps.keys().copied().find(|i| Some(*i) != active_pump)
-                            })
-                            .unwrap_or(pref_valve);
-                        (active_tank, active_pump, active_valve)
-                    };
-                    let (active_tank, active_pump, active_valve) = snapshot_prep;
-                    let mut guard = match state.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                    match (kind, path, inst) {
-                        ("tank", "Level", i) if Some(i) == active_tank => {
-                            guard.water_level = Some(value);
-                            applied_value = true;
-                        }
-                        ("pump", "State", i) if Some(i) == active_pump => {
-                            guard.pump_switch = Some(value >= 0.5);
-                            applied_value = true;
-                        }
-                        ("pump", "State", i) if Some(i) == active_valve => {
-                            guard.water_valve = Some(value >= 0.5);
-                            applied_value = true;
-                        }
-                        ("pump", "Mode", i) if Some(i) == active_pump => {
-                            guard.water_pump_mode = Some(value as u8);
-                            applied_value = true;
-                        }
-                        ("pump", "Mode", i) if Some(i) == active_valve => {
-                            guard.water_valve_mode = Some(value as u8);
-                            applied_value = true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if discovered || applied_value {
-                let snapshot = {
-                    let mut guard = match state.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                    if let Ok(d) = cerbo_devices.lock() {
-                        Self::apply_cerbo_to_state(&d, &mut guard);
-                    }
-                    guard.clone()
-                };
-                emitter.emit(app_handle, &snapshot, false);
-            }
-        } else if topic.starts_with("N/") && Self::parse_ev_topic(topic).is_some() {
-            // dbus-ev / dbus-evcharger on the GX. Discover every instance;
-            // apply Soc/Power only for the active selection (saved config if
-            // still present among discovered, else first found).
-            let Some((kind, inst, path)) = Self::parse_ev_topic(topic) else {
-                return;
-            };
-            let _ = cerbo_devices.lock().ok().map(|mut d| {
-                d.sweep_stale();
-                Self::apply_named_discovery(&mut d, kind, inst, path, payload);
-            });
-            let mut applied = false;
-            if matches!(path, "Soc" | "Ac/Power") {
-                if let Some(value) = Self::parse_cerbo_value(payload) {
-                    let effective = {
-                        let d = cerbo_devices.lock().ok();
-                        let ev_pref = ev_instances.as_ref().and_then(|(e, _)| *e);
-                        let evc_pref = ev_instances.as_ref().and_then(|(_, c)| *c);
-                        let active_ev = d
-                            .as_ref()
-                            .map(|dev| Self::resolve_active_instance(ev_pref, &dev.evs))
-                            .unwrap_or(ev_pref);
-                        let active_evc = d
-                            .as_ref()
-                            .map(|dev| Self::resolve_active_instance(evc_pref, &dev.evchargers))
-                            .unwrap_or(evc_pref);
-                        Some((active_ev, active_evc))
-                    };
-                    let (mut guard, mut cache) = match (state.lock(), ev_cache.lock()) {
-                        (Ok(g), Ok(c)) => (g, c),
-                        _ => return,
-                    };
-                    applied = Self::apply_ev_message(
-                        &mut guard, &mut cache, kind, inst, path, value, &effective,
-                    )
-                    .is_some();
-                }
-            }
-            // Always refresh discovered list onto state when we saw a topic.
-            let snapshot = {
-                let mut guard = match state.lock() {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
-                if let Ok(d) = cerbo_devices.lock() {
-                    Self::apply_cerbo_to_state(&d, &mut guard);
-                }
-                guard.clone()
-            };
-            if applied
-                || snapshot
-                    .discovered_water_ev
-                    .as_ref()
-                    .map(|v| !v.is_empty())
-                    .unwrap_or(false)
-            {
-                emitter.emit(app_handle, &snapshot, false);
-            }
-        } else if topic.starts_with("N/") && Self::parse_acload_topic(topic).is_some() {
-            // dbus-emporia-vue / Victron acload on the GX:
-            // N/<portal>/acload/<i>/Ac/Power | CustomName | ProductName.
-            // Cache under CerboDevices (stable instance key); overlay onto
-            // state.loads / state.load_names so daemon merges cannot rename.
-            let Some((inst, path)) = Self::parse_acload_topic(topic) else {
-                return;
-            };
-            let applied = cerbo_devices
-                .lock()
-                .ok()
-                .map(|mut d| {
-                    d.sweep_stale();
-                    Self::apply_acload_message(&mut d, inst, path, payload)
-                })
-                .unwrap_or(false);
-            if applied {
-                let snapshot = {
-                    let mut guard = match state.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                    if let Ok(d) = cerbo_devices.lock() {
-                        Self::apply_cerbo_to_state(&d, &mut guard);
-                    }
-                    guard.clone()
-                };
-                emitter.emit(app_handle, &snapshot, false);
-            }
         }
     }
 
@@ -2580,9 +2894,344 @@ impl MqttClient {
         }
     }
 
+    /// Merge daemon live power fields unless Cerbo MQTT owns the tile.
+    fn merge_power_fields(
+        new_state: &mut InverterState,
+        raw: &mut RawInverterState,
+        cerbo: &CerboOwnership,
+    ) {
+        // Never merge gt/g1/g2, tt/t1/t2, or battery_soc from daemon —
+        // treat inverter-control as not providing them (Cerbo only).
+        if !cerbo.owns_solar {
+            merge_opt(&mut new_state.solar_total, &mut raw.solar_total);
+        }
+        // Battery power/V/A: shunt-gated daemon fallback. SoC never from daemon.
+        if !cerbo.has_shunt {
+            merge_opt(&mut new_state.battery_power, &mut raw.battery_power);
+            merge_opt(&mut new_state.battery_voltage, &mut raw.battery_voltage);
+            merge_opt(&mut new_state.battery_current, &mut raw.battery_current);
+        }
+        if !cerbo.owns_vebus_mode {
+            merge_opt(&mut new_state.setpoint, &mut raw.setpoint);
+            merge_opt(&mut new_state.inverter_state, &mut raw.inverter_state);
+        }
+    }
+
+    /// Merge the daemon's grid and backup-selection fields.
+    fn merge_grid_fields(new_state: &mut InverterState, raw: &mut RawInverterState) {
+        // The daemon identifies the explicitly selected backup. Ordinary
+        // AC loads must never be inferred to be whole-house grid meters.
+        if let Some(backup) = raw.grid_backup.take() {
+            if backup.is_none() {
+                new_state.grid_using_backup = Some(false);
+            }
+            new_state.grid_backup = backup;
+            new_state.grid_backup_observed_at = Some(utc_time::unix_seconds_now());
+        }
+        merge_opt(&mut new_state.grid_using_backup, &mut raw.grid_using_backup);
+        merge_opt(
+            &mut new_state.grid_control_valid,
+            &mut raw.grid_control_valid,
+        );
+        if let Some(reason) = raw.grid_control_reason.take() {
+            new_state.grid_control_reason = reason;
+        }
+        if let Some(source) = raw.grid_control_source.take() {
+            new_state.grid_control_source = source;
+        }
+        if let Some(reason) = raw.grid_primary_reason.take() {
+            new_state.grid_primary_reason = reason;
+        }
+    }
+
+    /// Merge connection, version and flag fields published by the daemon.
+    fn merge_status_fields(
+        new_state: &mut InverterState,
+        raw: &mut RawInverterState,
+        cerbo: &CerboOwnership,
+    ) {
+        merge_opt(&mut new_state.version, &mut raw.version);
+        merge_opt(&mut new_state.dashboard_version, &mut raw.dashboard_version);
+        merge_opt(&mut new_state.uptime, &mut raw.uptime);
+        merge_opt(&mut new_state.ha_connected, &mut raw.ha_connected);
+        merge_opt(
+            &mut new_state.ha_direct_connected,
+            &mut raw.ha_direct_connected,
+        );
+        if let Some(mode) = raw.ess_mode.take() {
+            new_state.ess_mode = Some(mode);
+            new_state.ess_mode_observed_at =
+                (!raw.ess_mode_retained).then(utc_time::unix_seconds_now);
+        }
+        if !cerbo.owns_chargers {
+            merge_opt(&mut new_state.mppt_individual, &mut raw.mppt_individual);
+        }
+        // Bool coercions — keep existing if incoming is None
+        if let Some(value) = raw.dry_run.take() {
+            new_state.dry_run = Some(coerce_bool(&value));
+        }
+        // Map coercions
+        if let Some(map) = raw.booleans.take() {
+            new_state.booleans = Some(
+                map.into_iter()
+                    .filter_map(|(key, value)| {
+                        crate::inverter_control::control_bool(&value).map(|flag| {
+                            let canonical = crate::inverter_control::flag_key(&key)
+                                .unwrap_or(&key)
+                                .to_owned();
+                            (canonical, flag)
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        merge_opt(&mut new_state.features, &mut raw.features);
+    }
+
+    /// Merge dashboard configuration blocks published by the daemon.
+    fn merge_config_fields(new_state: &mut InverterState, raw: &mut RawInverterState) {
+        merge_opt(&mut new_state.ui_config, &mut raw.ui_config);
+        merge_opt(&mut new_state.daily_stats, &mut raw.daily_stats);
+        merge_opt(&mut new_state.solar_forecast, &mut raw.solar_forecast);
+        // EV + water come ONLY from Cerbo MQTT handlers (apply_ev_message /
+        // tank+pump). Do NOT merge daemon values — they overwrite live tiles.
+        // Washer/dryer/dishwasher: UI reads HA entities only — skip daemon.
+        merge_opt(&mut new_state.latest_version, &mut raw.latest_version);
+    }
+
+    /// Merge device collections and derived totals unless Cerbo owns them.
+    fn merge_collection_fields(
+        new_state: &mut InverterState,
+        raw: &mut RawInverterState,
+        cerbo: &CerboOwnership,
+    ) {
+        // Collection fields — Cerbo device maps win when discovered.
+        if !cerbo.owns_chargers {
+            merge_opt(&mut new_state.mppt_chargers, &mut raw.mppt_chargers);
+        }
+        if !cerbo.owns_pv {
+            merge_opt(&mut new_state.pv_inverters, &mut raw.pv_inverters);
+            merge_opt(
+                &mut new_state.pv_inverter_individual,
+                &mut raw.pv_inverter_individual,
+            );
+        }
+        if !cerbo.owns_batteries {
+            merge_opt(&mut new_state.batteries, &mut raw.batteries);
+        }
+        // Active loads: Cerbo acload services own the map (instance-keyed +
+        // load_names). Daemon loads are often name-keyed and would replace the
+        // Cerbo map on every inverter/state → UI flickers ids ↔ names.
+        if !cerbo.has_acloads {
+            merge_opt(&mut new_state.loads, &mut raw.loads);
+        }
+        // mppt_total from daemon mppt_individual only when Cerbo has no chargers.
+        // Otherwise apply_cerbo_to_state owns mppt_total / solar_total.
+        if !cerbo.owns_chargers {
+            new_state.mppt_total = new_state.mppt_individual.as_ref().map(|v| v.iter().sum());
+        }
+    }
+
+    /// Emit a persistent banner plus OS notification for a local alert.
+    fn emit_local_alert(
+        app_handle: &Option<SessionAppHandle>,
+        id: &str,
+        title: &str,
+        body: &str,
+        collected: &mut Vec<(String, String)>,
+    ) {
+        collected.push((title.to_string(), body.to_string()));
+        // Also send as persistent banner
+        if let Some(handle) = app_handle {
+            let _ = handle.emit(
+                "mqtt-notification",
+                MqttNotification {
+                    id: id.to_string(),
+                    level: "alarm".to_string(),
+                    title: title.to_string(),
+                    body: body.to_string(),
+                    source: "system".to_string(),
+                    ts: utc_time::rfc3339_now(),
+                },
+            );
+        }
+    }
+
+    /// Alert on every load drawing more than the configured threshold.
+    fn check_high_load_alerts(
+        state: &InverterState,
+        alert_state: &mut NotificationState,
+        app_handle: &Option<SessionAppHandle>,
+        collected: &mut Vec<(String, String)>,
+    ) {
+        let Some(loads) = state.loads.as_ref() else {
+            return;
+        };
+        let mut active_loads = std::collections::HashSet::new();
+        for (name, power) in loads {
+            if *power <= THRESHOLD_LOAD_W {
+                continue;
+            }
+            active_loads.insert(name.clone());
+            let alert = alert_state
+                .high_load
+                .entry(name.clone())
+                .or_insert_with(AlertState::new);
+            if alert.should_alert() {
+                let display_name = state
+                    .load_names
+                    .as_ref()
+                    .and_then(|m| m.get(name).cloned())
+                    .unwrap_or_else(|| name.clone());
+                Self::emit_local_alert(
+                    app_handle,
+                    "high-load",
+                    "High Load",
+                    &format!("{}: {}", display_name, fmt_watts(*power)),
+                    collected,
+                );
+            }
+        }
+        alert_state
+            .high_load
+            .retain(|name, _| active_loads.contains(name));
+    }
+
+    /// Alert while grid consumption stays above the configured threshold.
+    fn check_high_consumption_alert(
+        state: &InverterState,
+        alert_state: &mut NotificationState,
+        app_handle: &Option<SessionAppHandle>,
+        collected: &mut Vec<(String, String)>,
+    ) {
+        let Some(tt) = state.tt else {
+            return;
+        };
+        if tt <= THRESHOLD_CONSUMPTION_W {
+            alert_state.high_consumption.check_resolved();
+            return;
+        }
+        if alert_state.high_consumption.should_alert() {
+            Self::emit_local_alert(
+                app_handle,
+                "high-consumption",
+                "High Consumption",
+                &format!("Consumption: {}", fmt_watts(tt)),
+                collected,
+            );
+        }
+    }
+
+    /// Alert while the water tank stays below the configured level.
+    fn check_low_water_alert(
+        state: &InverterState,
+        alert_state: &mut NotificationState,
+        app_handle: &Option<SessionAppHandle>,
+        collected: &mut Vec<(String, String)>,
+    ) {
+        let Some(water_level) = state.water_level else {
+            return;
+        };
+        if water_level >= THRESHOLD_WATER_CM {
+            alert_state.low_water.check_resolved();
+            return;
+        }
+        if alert_state.low_water.should_alert_value(water_level) {
+            Self::emit_local_alert(
+                app_handle,
+                "low-water",
+                "Low Water",
+                &format!("Water level: {} cm", water_level),
+                collected,
+            );
+        }
+    }
+
+    /// Alert while solar production stays above the configured threshold.
+    fn check_high_solar_alert(
+        state: &InverterState,
+        alert_state: &mut NotificationState,
+        app_handle: &Option<SessionAppHandle>,
+        collected: &mut Vec<(String, String)>,
+    ) {
+        let Some(solar_total) = state.solar_total else {
+            return;
+        };
+        if solar_total <= THRESHOLD_SOLAR_W {
+            alert_state.high_solar.check_resolved();
+            return;
+        }
+        if alert_state.high_solar.should_alert() {
+            Self::emit_local_alert(
+                app_handle,
+                "high-solar",
+                "High Solar",
+                &format!("Solar: {}", fmt_watts(solar_total)),
+                collected,
+            );
+        }
+    }
+
+    /// Run threshold alerts and fan them out to the OS and the UI.
+    fn run_alert_checks(
+        state: &InverterState,
+        notifications: &Arc<Mutex<NotificationState>>,
+        app_handle: &Option<SessionAppHandle>,
+    ) {
+        // Skip alert/notification processing when window hidden (CPU/battery optimization)
+        let hidden =
+            crate::app_visibility::WINDOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
+        if hidden {
+            return;
+        }
+
+        let mut alert_notifications: Vec<(String, String)> = Vec::new();
+        if let Ok(mut alert_state) = notifications.lock() {
+            Self::check_high_load_alerts(
+                state,
+                &mut alert_state,
+                app_handle,
+                &mut alert_notifications,
+            );
+            Self::check_high_consumption_alert(
+                state,
+                &mut alert_state,
+                app_handle,
+                &mut alert_notifications,
+            );
+            Self::check_low_water_alert(
+                state,
+                &mut alert_state,
+                app_handle,
+                &mut alert_notifications,
+            );
+            Self::check_high_solar_alert(
+                state,
+                &mut alert_state,
+                app_handle,
+                &mut alert_notifications,
+            );
+        }
+
+        if let Some(handle) = app_handle {
+            for (title, body) in &alert_notifications {
+                let _ = handle
+                    .notification()
+                    .builder()
+                    .title(title)
+                    .body(body)
+                    .show();
+                let _ = handle.emit(
+                    "notification",
+                    serde_json::json!({ "title": title, "body": body }),
+                );
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn process_state_update(
-        raw: RawInverterState,
+        mut raw: RawInverterState,
         state: Arc<Mutex<InverterState>>,
         app_handle: Option<SessionAppHandle>,
         notifications: Arc<Mutex<NotificationState>>,
@@ -2598,295 +3247,25 @@ impl MqttClient {
             guard.clone()
         };
 
-        // Merge numeric scalars — keep existing if incoming is None
-        macro_rules! merge_opt {
-            ($field:ident, $val:expr) => {
-                if $val.is_some() {
-                    new_state.$field = $val;
-                }
-            };
-        }
-
         // Snapshot which Cerbo maps already own live tiles so daemon
         // zeros/partials cannot clobber them (same pattern as EV / shunt).
-        // gt/tt/soc are never taken from daemon — Cerbo apply_cerbo_to_state
-        // owns those tiles (systemcalc + voltage_soc) whether or not owns_* yet.
-        let cerbo_flags = cerbo_devices.as_ref().and_then(|c| {
-            c.lock().ok().map(|d| {
-                (
-                    d.has_shunt(),
-                    d.owns_vebus_mode(),
-                    d.owns_chargers(),
-                    d.owns_pv(),
-                    d.owns_batteries(),
-                    d.owns_solar(),
-                    !d.acloads.is_empty(),
-                )
-            })
-        });
-        let (
-            cerbo_has_shunt,
-            cerbo_owns_vebus_mode,
-            cerbo_owns_chargers,
-            cerbo_owns_pv,
-            cerbo_owns_batteries,
-            cerbo_owns_solar,
-            cerbo_has_acloads,
-        ) = cerbo_flags.unwrap_or((false, false, false, false, false, false, false));
+        let cerbo = CerboOwnership::detect(cerbo_devices.as_ref());
 
-        // Never merge gt/g1/g2, tt/t1/t2, or battery_soc from daemon —
-        // treat inverter-control as not providing them (Cerbo only).
-        if !cerbo_owns_solar {
-            merge_opt!(solar_total, raw.solar_total);
-        }
-        // Battery power/V/A: shunt-gated daemon fallback. SoC never from daemon.
-        if !cerbo_has_shunt {
-            merge_opt!(battery_power, raw.battery_power);
-            merge_opt!(battery_voltage, raw.battery_voltage);
-            merge_opt!(battery_current, raw.battery_current);
-        }
-        if !cerbo_owns_vebus_mode {
-            merge_opt!(setpoint, raw.setpoint);
-            merge_opt!(inverter_state, raw.inverter_state);
-        }
-        // The daemon identifies the explicitly selected backup. Ordinary
-        // AC loads must never be inferred to be whole-house grid meters.
-        if let Some(backup) = raw.grid_backup {
-            if backup.is_none() {
-                new_state.grid_using_backup = Some(false);
-            }
-            new_state.grid_backup = backup;
-            new_state.grid_backup_observed_at = Some(utc_time::unix_seconds_now());
-        }
-        merge_opt!(grid_using_backup, raw.grid_using_backup);
-        merge_opt!(grid_control_valid, raw.grid_control_valid);
-        if let Some(reason) = raw.grid_control_reason {
-            new_state.grid_control_reason = reason;
-        }
-        if let Some(source) = raw.grid_control_source {
-            new_state.grid_control_source = source;
-        }
-        if let Some(reason) = raw.grid_primary_reason {
-            new_state.grid_primary_reason = reason;
-        }
-        merge_opt!(version, raw.version);
-        merge_opt!(dashboard_version, raw.dashboard_version);
-        merge_opt!(uptime, raw.uptime);
-        merge_opt!(ha_connected, raw.ha_connected);
-        merge_opt!(ha_direct_connected, raw.ha_direct_connected);
-        if let Some(mode) = raw.ess_mode {
-            new_state.ess_mode = Some(mode);
-            new_state.ess_mode_observed_at =
-                (!raw.ess_mode_retained).then(utc_time::unix_seconds_now);
-        }
-        if !cerbo_owns_chargers {
-            merge_opt!(mppt_individual, raw.mppt_individual);
-        }
-        merge_opt!(ui_config, raw.ui_config);
-        merge_opt!(daily_stats, raw.daily_stats);
-        merge_opt!(solar_forecast, raw.solar_forecast);
-        // EV + water come ONLY from Cerbo MQTT handlers (apply_ev_message /
-        // tank+pump). Do NOT merge daemon values — they overwrite live tiles.
-        // Washer/dryer/dishwasher: UI reads HA entities only — skip daemon.
-        merge_opt!(latest_version, raw.latest_version);
-
-        // Bool coercions — keep existing if incoming is None
-        if let Some(ref v) = raw.dry_run {
-            new_state.dry_run = Some(coerce_bool(v));
-        }
-
-        // Map coercions
-        if let Some(map) = raw.booleans {
-            new_state.booleans = Some(
-                map.into_iter()
-                    .filter_map(|(key, value)| {
-                        crate::inverter_control::control_bool(&value).map(|flag| {
-                            let canonical = crate::inverter_control::flag_key(&key)
-                                .unwrap_or(&key)
-                                .to_owned();
-                            (canonical, flag)
-                        })
-                    })
-                    .collect(),
-            );
-        }
-        merge_opt!(features, raw.features);
-
-        // Collection fields — Cerbo device maps win when discovered.
-        if !cerbo_owns_chargers {
-            merge_opt!(mppt_chargers, raw.mppt_chargers);
-        }
-        if !cerbo_owns_pv {
-            merge_opt!(pv_inverters, raw.pv_inverters);
-            merge_opt!(pv_inverter_individual, raw.pv_inverter_individual);
-        }
-        if !cerbo_owns_batteries {
-            merge_opt!(batteries, raw.batteries);
-        }
-        // Active loads: Cerbo acload services own the map (instance-keyed +
-        // load_names). Daemon loads are often name-keyed and would replace the
-        // Cerbo map on every inverter/state → UI flickers ids ↔ names.
-        if !cerbo_has_acloads {
-            merge_opt!(loads, raw.loads);
-        }
-
-        // mppt_total from daemon mppt_individual only when Cerbo has no chargers.
-        // Otherwise apply_cerbo_to_state owns mppt_total / solar_total.
-        if !cerbo_owns_chargers {
-            new_state.mppt_total = new_state.mppt_individual.as_ref().map(|v| v.iter().sum());
-        }
+        Self::merge_power_fields(&mut new_state, &mut raw, &cerbo);
+        Self::merge_grid_fields(&mut new_state, &mut raw);
+        Self::merge_status_fields(&mut new_state, &mut raw, &cerbo);
+        Self::merge_config_fields(&mut new_state, &mut raw);
+        Self::merge_collection_fields(&mut new_state, &mut raw, &cerbo);
 
         // GX-discovered devices win over daemon arrays (see
         // apply_cerbo_to_state) so batteries/MPPTs survive daemon outages.
-        if let Some(cerbo) = cerbo_devices.as_ref() {
-            if let Ok(d) = cerbo.lock() {
+        if let Some(cerbo_devices) = cerbo_devices.as_ref() {
+            if let Ok(d) = cerbo_devices.lock() {
                 Self::apply_cerbo_to_state(&d, &mut new_state);
             }
         }
 
-        // Skip alert/notification processing when window hidden (CPU/battery optimization)
-        let hidden =
-            crate::app_visibility::WINDOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
-
-        if !hidden {
-            let mut alert_notifications: Vec<(String, String)> = Vec::new();
-            if let Ok(mut alert_state) = notifications.lock() {
-                let mut active_loads = std::collections::HashSet::new();
-                if let Some(ref loads) = new_state.loads {
-                    for (name, power) in loads {
-                        if *power > THRESHOLD_LOAD_W {
-                            active_loads.insert(name.clone());
-                            let alert = alert_state
-                                .high_load
-                                .entry(name.clone())
-                                .or_insert_with(AlertState::new);
-                            if alert.should_alert() {
-                                let display_name = new_state
-                                    .load_names
-                                    .as_ref()
-                                    .and_then(|m| m.get(name).cloned())
-                                    .unwrap_or_else(|| name.clone());
-                                let title = "High Load".to_string();
-                                let body = format!("{}: {}", display_name, fmt_watts(*power));
-                                alert_notifications.push((title.clone(), body.clone()));
-                                // Also send as persistent banner
-                                if let Some(ref handle) = app_handle {
-                                    let alert_id = "high-load".to_string();
-                                    let _ = handle.emit(
-                                        "mqtt-notification",
-                                        MqttNotification {
-                                            id: alert_id,
-                                            level: "alarm".to_string(),
-                                            title: title.clone(),
-                                            body: body.clone(),
-                                            source: "system".to_string(),
-                                            ts: utc_time::rfc3339_now(),
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    alert_state
-                        .high_load
-                        .retain(|name, _| active_loads.contains(name));
-                }
-
-                if let Some(tt) = new_state.tt {
-                    if tt > THRESHOLD_CONSUMPTION_W {
-                        if alert_state.high_consumption.should_alert() {
-                            let title = "High Consumption".to_string();
-                            let body = format!("Consumption: {}", fmt_watts(tt));
-                            alert_notifications.push((title.clone(), body.clone()));
-                            // Also send as persistent banner
-                            if let Some(ref handle) = app_handle {
-                                let alert_id = "high-consumption".to_string();
-                                let _ = handle.emit(
-                                    "mqtt-notification",
-                                    MqttNotification {
-                                        id: alert_id,
-                                        level: "alarm".to_string(),
-                                        title: title.clone(),
-                                        body: body.clone(),
-                                        source: "system".to_string(),
-                                        ts: utc_time::rfc3339_now(),
-                                    },
-                                );
-                            }
-                        }
-                    } else {
-                        alert_state.high_consumption.check_resolved();
-                    }
-                }
-                if let Some(wl) = new_state.water_level {
-                    if wl < THRESHOLD_WATER_CM {
-                        if alert_state.low_water.should_alert_value(wl) {
-                            let title = "Low Water".to_string();
-                            let body = format!("Water level: {} cm", wl);
-                            alert_notifications.push((title.clone(), body.clone()));
-                            // Also send as persistent banner
-                            if let Some(ref handle) = app_handle {
-                                let alert_id = "low-water".to_string();
-                                let _ = handle.emit(
-                                    "mqtt-notification",
-                                    MqttNotification {
-                                        id: alert_id,
-                                        level: "alarm".to_string(),
-                                        title: title.clone(),
-                                        body: body.clone(),
-                                        source: "system".to_string(),
-                                        ts: utc_time::rfc3339_now(),
-                                    },
-                                );
-                            }
-                        }
-                    } else {
-                        alert_state.low_water.check_resolved();
-                    }
-                }
-                if let Some(st) = new_state.solar_total {
-                    if st > THRESHOLD_SOLAR_W {
-                        if alert_state.high_solar.should_alert() {
-                            let title = "High Solar".to_string();
-                            let body = format!("Solar: {}", fmt_watts(st));
-                            alert_notifications.push((title.clone(), body.clone()));
-                            // Also send as persistent banner
-                            if let Some(ref handle) = app_handle {
-                                let alert_id = "high-solar".to_string();
-                                let _ = handle.emit(
-                                    "mqtt-notification",
-                                    MqttNotification {
-                                        id: alert_id,
-                                        level: "alarm".to_string(),
-                                        title: title.clone(),
-                                        body: body.clone(),
-                                        source: "system".to_string(),
-                                        ts: utc_time::rfc3339_now(),
-                                    },
-                                );
-                            }
-                        }
-                    } else {
-                        alert_state.high_solar.check_resolved();
-                    }
-                }
-            }
-
-            if let Some(ref handle) = app_handle {
-                for (title, body) in &alert_notifications {
-                    let _ = handle
-                        .notification()
-                        .builder()
-                        .title(title)
-                        .body(body)
-                        .show();
-                    let _ = handle.emit(
-                        "notification",
-                        serde_json::json!({ "title": title, "body": body }),
-                    );
-                }
-            }
-        }
+        Self::run_alert_checks(&new_state, &notifications, &app_handle);
 
         // Restore EV fields/presence BEFORE emitting so the UI never sees
         // the pre-restore state (no flash/blink on HA poll interval).
