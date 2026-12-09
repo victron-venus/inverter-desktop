@@ -930,7 +930,6 @@ async fn exercise_peer_preview(
     state: &SmokeState,
     media: &MediaService,
     anchor: &tauri::WebviewWindow,
-    window: &tauri::WebviewWindow,
     window_geometry: &Value,
     options: &Options,
 ) -> Result<(), String> {
@@ -1107,16 +1106,7 @@ async fn exercise_live(
             return Err("Live preview stole focus from the native anchor".into());
         }
         if !revoke {
-            exercise_peer_preview(
-                app,
-                state,
-                media,
-                anchor,
-                &window,
-                &window_geometry,
-                options,
-            )
-            .await?;
+            exercise_peer_preview(app, state, media, anchor, &window_geometry, options).await?;
         }
         finish_live_preview(app, state, media, &window, &lease, revoke, started).await?;
     }
