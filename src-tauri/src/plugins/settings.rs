@@ -98,43 +98,34 @@ fn valid_editor(editor: &JsonEditor) -> bool {
         && editor_schema(&editor.schema, 0, &mut remaining)
 }
 
-fn editor_schema(schema: &Value, depth: usize, remaining: &mut usize) -> bool {
-    if depth > 8 || *remaining == 0 {
-        return false;
-    }
-    *remaining -= 1;
-    let Some(object) = schema.as_object() else {
-        return false;
-    };
-    let allowed = [
-        "type",
-        "title",
-        "description",
-        "properties",
-        "required",
-        "additionalProperties",
-        "items",
-        "minItems",
-        "maxItems",
-        "maxProperties",
-        "minLength",
-        "maxLength",
-        "minimum",
-        "maximum",
-        "enum",
-        "default",
-        "const",
-        "x-options-source",
-        "x-options-prefixes",
-        "x-options-multiple",
-    ];
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return false;
-    }
-    let kind = schema["type"].as_str().unwrap_or("");
-    if !["object", "array", "string", "boolean", "number", "integer"].contains(&kind) {
-        return false;
-    }
+const SCHEMA_KEYS: &[&str] = &[
+    "type",
+    "title",
+    "description",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "minItems",
+    "maxItems",
+    "maxProperties",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "enum",
+    "default",
+    "const",
+    "x-options-source",
+    "x-options-prefixes",
+    "x-options-multiple",
+];
+
+const SCHEMA_KINDS: &[&str] = &["object", "array", "string", "boolean", "number", "integer"];
+
+type SchemaObject = serde_json::Map<String, Value>;
+
+fn valid_schema_bounds(object: &SchemaObject) -> bool {
     for (key, bound) in [("title", 128), ("description", 512)] {
         if object
             .get(key)
@@ -167,12 +158,19 @@ fn editor_schema(schema: &Value, depth: usize, remaining: &mut usize) -> bool {
         {
             return false;
         }
-        if let (Some(min), Some(max)) = (schema[min].as_f64(), schema[max].as_f64()) {
+        if let (Some(min), Some(max)) = (
+            object.get(min).and_then(Value::as_f64),
+            object.get(max).and_then(Value::as_f64),
+        ) {
             if min > max {
                 return false;
             }
         }
     }
+    true
+}
+
+fn valid_options_field(object: &SchemaObject, kind: &str) -> bool {
     let source = object.get("x-options-source").and_then(Value::as_str);
     if object.contains_key("x-options-source") && source.is_none() {
         return false;
@@ -189,32 +187,33 @@ fn editor_schema(schema: &Value, depth: usize, remaining: &mut usize) -> bool {
         Some(Value::Bool(value)) => *value,
         _ => return false,
     };
-    if !valid_options(source, &prefixes, multiple)
-        || (source.is_some() && (kind != "string" || object.contains_key("enum")))
-    {
+    valid_options(source, &prefixes, multiple)
+        && !(source.is_some() && (kind != "string" || object.contains_key("enum")))
+}
+
+fn valid_enum(object: &SchemaObject, schema: &Value) -> bool {
+    let Some(values) = object.get("enum") else {
+        return true;
+    };
+    let Some(values) = values.as_array() else {
         return false;
+    };
+    let mut scalar_schema = schema.clone();
+    if let Some(scalar) = scalar_schema.as_object_mut() {
+        scalar.remove("enum");
+        scalar.remove("default");
+        scalar.remove("const");
     }
-    if let Some(values) = object.get("enum") {
-        let Some(values) = values.as_array() else {
-            return false;
-        };
-        let mut scalar_schema = schema.clone();
-        if let Some(scalar) = scalar_schema.as_object_mut() {
-            scalar.remove("enum");
-            scalar.remove("default");
-            scalar.remove("const");
-        }
-        if values.is_empty()
-            || values.len() > 128
-            || values.iter().enumerate().any(|(index, value)| {
-                (!value.is_string() && !value.is_number() && !value.is_boolean())
-                    || values[..index].contains(value)
-                    || !json_value_matches(value, &scalar_schema)
-            })
-        {
-            return false;
-        }
-    }
+    !(values.is_empty()
+        || values.len() > 128
+        || values.iter().enumerate().any(|(index, value)| {
+            (!value.is_string() && !value.is_number() && !value.is_boolean())
+                || values[..index].contains(value)
+                || !json_value_matches(value, &scalar_schema)
+        }))
+}
+
+fn valid_kind_keys(kind: &str, object: &SchemaObject) -> bool {
     for (allowed_kind, keys) in [
         (
             "object",
@@ -232,69 +231,106 @@ fn editor_schema(schema: &Value, depth: usize, remaining: &mut usize) -> bool {
             return false;
         }
     }
-    if !["number", "integer"].contains(&kind)
-        && ["minimum", "maximum"]
+    ["number", "integer"].contains(&kind)
+        || !["minimum", "maximum"]
             .iter()
             .any(|key| object.contains_key(*key))
-    {
+}
+
+fn valid_required(object: &SchemaObject, properties: Option<&SchemaObject>) -> bool {
+    let Some(required) = object.get("required") else {
+        return true;
+    };
+    let Some(required) = required.as_array() else {
+        return false;
+    };
+    !(required.len() > 128
+        || required.iter().any(|key| {
+            key.as_str().is_none_or(|key| {
+                !properties.is_some_and(|properties| properties.contains_key(key))
+            })
+        }))
+}
+
+fn valid_object_children(object: &SchemaObject, depth: usize, remaining: &mut usize) -> bool {
+    let properties = match object.get("properties") {
+        None => None,
+        Some(Value::Object(value)) => Some(value),
+        _ => return false,
+    };
+    if properties.is_some_and(|values| {
+        values.len() > 128
+            || values.iter().any(|(key, value)| {
+                key.is_empty()
+                    || key.len() > 64
+                    || matches!(key.as_str(), "__proto__" | "constructor" | "prototype")
+                    || !editor_schema(value, depth + 1, remaining)
+            })
+    }) {
         return false;
     }
-    if kind == "object" {
-        let properties = match object.get("properties") {
-            None => None,
-            Some(Value::Object(value)) => Some(value),
-            _ => return false,
-        };
-        if properties.is_some_and(|values| {
-            values.len() > 128
-                || values.iter().any(|(key, value)| {
-                    key.is_empty()
-                        || key.len() > 64
-                        || matches!(key.as_str(), "__proto__" | "constructor" | "prototype")
-                        || !editor_schema(value, depth + 1, remaining)
-                })
-        }) {
-            return false;
-        }
-        if let Some(required) = object.get("required") {
-            let Some(required) = required.as_array() else {
-                return false;
-            };
-            if required.len() > 128
-                || required.iter().any(|key| {
-                    key.as_str().is_none_or(|key| {
-                        !properties.is_some_and(|properties| properties.contains_key(key))
-                    })
-                })
-            {
-                return false;
-            }
-        }
-        if let Some(additional) = object.get("additionalProperties") {
-            if !additional.is_boolean() && !editor_schema(additional, depth + 1, remaining) {
-                return false;
-            }
-        }
-    } else if kind == "array" {
-        if !editor_schema(&schema["items"], depth + 1, remaining) {
-            return false;
-        }
-    } else if object.contains_key("properties")
-        || object.contains_key("items")
-        || object.contains_key("additionalProperties")
-        || object.contains_key("required")
-    {
+    if !valid_required(object, properties) {
         return false;
     }
-    for key in ["default", "const"] {
-        if object
-            .get(key)
-            .is_some_and(|value| !json_value_matches(value, schema))
-        {
+    if let Some(additional) = object.get("additionalProperties") {
+        if !additional.is_boolean() && !editor_schema(additional, depth + 1, remaining) {
             return false;
         }
     }
     true
+}
+
+fn valid_children(
+    object: &SchemaObject,
+    schema: &Value,
+    kind: &str,
+    depth: usize,
+    remaining: &mut usize,
+) -> bool {
+    match kind {
+        "object" => valid_object_children(object, depth, remaining),
+        "array" => editor_schema(&schema["items"], depth + 1, remaining),
+        _ => {
+            !(object.contains_key("properties")
+                || object.contains_key("items")
+                || object.contains_key("additionalProperties")
+                || object.contains_key("required"))
+        }
+    }
+}
+
+fn valid_literals(object: &SchemaObject, schema: &Value) -> bool {
+    ["default", "const"].iter().all(|key| {
+        object
+            .get(*key)
+            .is_none_or(|value| json_value_matches(value, schema))
+    })
+}
+
+fn editor_schema(schema: &Value, depth: usize, remaining: &mut usize) -> bool {
+    if depth > 8 || *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    let Some(object) = schema.as_object() else {
+        return false;
+    };
+    if object
+        .keys()
+        .any(|key| !SCHEMA_KEYS.contains(&key.as_str()))
+    {
+        return false;
+    }
+    let kind = schema["type"].as_str().unwrap_or("");
+    if !SCHEMA_KINDS.contains(&kind) {
+        return false;
+    }
+    valid_schema_bounds(object)
+        && valid_options_field(object, kind)
+        && valid_enum(object, schema)
+        && valid_kind_keys(kind, object)
+        && valid_children(object, schema, kind, depth, remaining)
+        && valid_literals(object, schema)
 }
 
 fn json_value_matches(value: &Value, schema: &Value) -> bool {
@@ -475,6 +511,66 @@ fn bounded_text(text: &Option<String>, maximum: usize) -> bool {
     text.as_ref().is_none_or(|text| text.len() <= maximum)
 }
 
+fn field_rejected(key: &str, raw: &RawField, required: &BTreeSet<&String>) -> bool {
+    key.is_empty()
+        || key.len() > 64
+        || !key.as_bytes()[0].is_ascii_alphanumeric()
+        || !key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+        || matches!(key, "__proto__" | "constructor" | "prototype")
+        || !bounded_text(&raw.title, 128)
+        || !bounded_text(&raw.description, 512)
+        || (raw.secret
+            && (raw.kind != SettingType::String || raw.default.is_some() || raw.choices.is_some()))
+        || (raw.omit_empty
+            && (required.iter().any(|known| known.as_str() == key)
+                || raw.secret
+                || raw.kind != SettingType::String
+                || raw.default.as_ref().and_then(Value::as_str) != Some("")))
+        || (raw.omit_default
+            && (required.iter().any(|known| known.as_str() == key)
+                || raw.secret
+                || raw.default.is_none()))
+        || (raw.editor.is_some()
+            && (raw.kind != SettingType::String
+                || raw.choices.is_some()
+                || raw.options_source.is_some()))
+        || raw
+            .editor
+            .as_ref()
+            .is_some_and(|editor| !valid_editor(editor))
+        || !valid_options(
+            raw.options_source.as_deref(),
+            &raw.options_prefixes,
+            raw.options_multiple,
+        )
+        || (raw.options_source.is_some()
+            && (raw.kind != SettingType::String || raw.secret || raw.choices.is_some()))
+        || (raw.kind != SettingType::String
+            && (raw.choices.is_some() || raw.min_length.is_some() || raw.max_length.is_some()))
+        || (!matches!(raw.kind, SettingType::Number | SettingType::Integer)
+            && (raw.minimum.is_some() || raw.maximum.is_some()))
+        || raw.min_length.is_some_and(|n| n > MAX_STRING)
+        || raw.max_length.is_some_and(|n| n > MAX_STRING)
+        || raw
+            .min_length
+            .zip(raw.max_length)
+            .is_some_and(|(min, max)| min > max)
+        || raw
+            .minimum
+            .zip(raw.maximum)
+            .is_some_and(|(min, max)| min > max)
+        || raw.minimum.is_some_and(|n| !n.is_finite())
+        || raw.maximum.is_some_and(|n| !n.is_finite())
+        || raw.choices.as_ref().is_some_and(|items| {
+            items.is_empty()
+                || items.len() > 32
+                || items.iter().any(|item| item.len() > MAX_STRING)
+                || items.iter().collect::<BTreeSet<_>>().len() != items.len()
+        })
+}
+
 impl SettingsSchema {
     pub(crate) fn compile(manifest: &PluginManifest) -> Result<Self, String> {
         if !manifest
@@ -505,66 +601,7 @@ impl SettingsSchema {
         }
         let mut fields = Vec::new();
         for (key, raw) in raw.properties {
-            if key.is_empty()
-                || key.len() > 64
-                || !key.as_bytes()[0].is_ascii_alphanumeric()
-                || !key
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
-                || matches!(key.as_str(), "__proto__" | "constructor" | "prototype")
-                || !bounded_text(&raw.title, 128)
-                || !bounded_text(&raw.description, 512)
-                || (raw.secret
-                    && (raw.kind != SettingType::String
-                        || raw.default.is_some()
-                        || raw.choices.is_some()))
-                || (raw.omit_empty
-                    && (required.contains(&key)
-                        || raw.secret
-                        || raw.kind != SettingType::String
-                        || raw.default.as_ref().and_then(Value::as_str) != Some("")))
-                || (raw.omit_default
-                    && (required.contains(&key) || raw.secret || raw.default.is_none()))
-                || (raw.editor.is_some()
-                    && (raw.kind != SettingType::String
-                        || raw.choices.is_some()
-                        || raw.options_source.is_some()))
-                || raw
-                    .editor
-                    .as_ref()
-                    .is_some_and(|editor| !valid_editor(editor))
-                || !valid_options(
-                    raw.options_source.as_deref(),
-                    &raw.options_prefixes,
-                    raw.options_multiple,
-                )
-                || (raw.options_source.is_some()
-                    && (raw.kind != SettingType::String || raw.secret || raw.choices.is_some()))
-                || (raw.kind != SettingType::String
-                    && (raw.choices.is_some()
-                        || raw.min_length.is_some()
-                        || raw.max_length.is_some()))
-                || (!matches!(raw.kind, SettingType::Number | SettingType::Integer)
-                    && (raw.minimum.is_some() || raw.maximum.is_some()))
-                || raw.min_length.is_some_and(|n| n > MAX_STRING)
-                || raw.max_length.is_some_and(|n| n > MAX_STRING)
-                || raw
-                    .min_length
-                    .zip(raw.max_length)
-                    .is_some_and(|(min, max)| min > max)
-                || raw
-                    .minimum
-                    .zip(raw.maximum)
-                    .is_some_and(|(min, max)| min > max)
-                || raw.minimum.is_some_and(|n| !n.is_finite())
-                || raw.maximum.is_some_and(|n| !n.is_finite())
-                || raw.choices.as_ref().is_some_and(|items| {
-                    items.is_empty()
-                        || items.len() > 32
-                        || items.iter().any(|item| item.len() > MAX_STRING)
-                        || items.iter().collect::<BTreeSet<_>>().len() != items.len()
-                })
-            {
+            if field_rejected(&key, &raw, &required) {
                 return Err("Unsupported plugin settings field".into());
             }
             let field = SettingField {

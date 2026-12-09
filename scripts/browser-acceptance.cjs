@@ -72,7 +72,12 @@ let failedScenario = null
 async function eventually(read, predicate, message) {
   const deadline = performance.now() + timeouts.nativeStateMs
   let value
-  while (performance.now() < deadline) { value = await read(); if (predicate(value)) return value; await delay(40) }
+  // Polling stays serial: each observation must finish before the next attempt.
+  while (performance.now() < deadline) {
+    value = await read() // NOSONAR - deadline polling must observe each read before the next check
+    if (predicate(value)) return value
+    await delay(40) // NOSONAR - the retry delay must follow the observation it schedules after
+  }
   assert.fail(`${message}: ${JSON.stringify(value)}`)
 }
 async function readTariffDownload(download) {
@@ -145,17 +150,21 @@ async function main() {
       const f = window.__acceptance = { ...fixture, calls: [], unexpected: [], authFailure: true,
         unlocked: false, rejectSettings: false, notificationSession: null, tariffExports: [], runtimeMode }
       localStorage.setItem('theme', f.config.color_scheme)
-      mockWindows(location.pathname === '/about' ? 'about' : location.pathname === '/config' ? 'config' : 'main')
+      let windowLabel = 'main'
+      if (location.pathname === '/about') windowLabel = 'about'
+      else if (location.pathname === '/config') windowLabel = 'config'
+      mockWindows(windowLabel)
       f.emit = (event, payload) => window.__TAURI_INTERNALS__.invoke('plugin:event|emit', { event, payload })
       mockIPC(async (command, args = {}) => {
-        // Native invoke serializes payloads; Vue reactive proxies are not cloneable.
-        args = JSON.parse(JSON.stringify(args))
+        // Snapshot the payload as native invoke would. `structuredClone` rejects
+        // Vue reactive proxies, so JSON serialization mirrors the real boundary.
+        args = JSON.parse(JSON.stringify(args)) // NOSONAR - reactive proxies are not structured-cloneable; JSON matches native IPC serialisation
         f.calls.push({ command, args })
         switch (command) {
-          case 'auth_status': if (f.authFailure) throw Error('Synthetic settings unavailable'); return { unlocked: f.unlocked }
+          case 'auth_status': if (f.authFailure) throw new Error('Synthetic settings unavailable'); return { unlocked: f.unlocked }
           case 'auth_biometric_available': return false
           case 'auth_login':
-            if (args.username !== 'fixture' || args.password !== 'synthetic-password') throw Error('Synthetic invalid login')
+            if (args.username !== 'fixture' || args.password !== 'synthetic-password') throw new Error('Synthetic invalid login')
             f.unlocked = true; return 'synthetic-session'
           case 'get_config': return structuredClone(f.config)
           case 'save_config': f.config = structuredClone(args.config); return null
@@ -169,15 +178,15 @@ async function main() {
             return null
           case 'get_plugin_snapshot': case 'get_plugin_groups': return []
           case 'get_setpoint_override':
-            if (!args.notificationSession || args.notificationSession !== f.notificationSession) throw Error('Synthetic inverter connection changed')
+            if (!args.notificationSession || args.notificationSession !== f.notificationSession) throw new Error('Synthetic inverter connection changed')
             return { notification_session: args.notificationSession, status: { value: null, last_error: null } }
           case 'plugin:notification|is_permission_granted': return true
           case 'set_window_hidden': case 'disconnect_inverter': case 'send_notification':
           case 'test_mqtt_connection': case 'set_auto_start': case 'close_config_window':
           case 'plugin:window|close': case 'plugin:opener|open_url': return null
-          case 'open_config_window': if (f.rejectSettings) throw Error('Synthetic window rejection'); return null
+          case 'open_config_window': if (f.rejectSettings) throw new Error('Synthetic window rejection'); return null
           case 'perform_action': return null
-          default: f.unexpected.push(command); throw Error(`Unexpected native command ${command}`)
+          default: f.unexpected.push(command); throw new Error(`Unexpected native command ${command}`)
         }
       }, { shouldMockEvents: true })
     }.toString()})(${JSON.stringify({ ...fixture, origin })})` })

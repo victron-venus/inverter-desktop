@@ -21,14 +21,13 @@
     </HoverTip>
 
     <span class="soft-divider"></span>
-    <span
+    <output
       data-testid="telemetry-quality"
-      role="status"
       :title="telemetryTitle"
       :class="telemetry.quality === 'live' ? 'text-muted' : 'text-consumption'"
     >
       {{ $t(`status.telemetry${telemetry.quality}`) }}
-    </span>
+    </output>
 
     <slot name="connections" />
 

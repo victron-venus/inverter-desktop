@@ -150,19 +150,19 @@ describe('desktop plugin settings', () => {
       throw new Error(`Unexpected IPC: ${command}`)
     })
     const opening = open()
-    const node = wrapper!.get('[role="status"]').element
+    const node = wrapper!.get('output[aria-atomic="true"]').element
     const mounted = await opening
-    expect(mounted.get('[role="status"]').element).toBe(node)
+    expect(mounted.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent).toBe('')
     expect(node.getAttribute('aria-atomic')).toBe('true')
     failed = true
     pending.reject(new Error('Choices unavailable'))
     await flushPromises()
-    expect(mounted.get('[role="status"]').element).toBe(node)
+    expect(mounted.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent).toBe(en.plugins.manager.choicesUnavailable)
     await button(en.plugins.manager.refreshChoices).trigger('click')
     await flushPromises()
-    expect(mounted.get('[role="status"]').element).toBe(node)
+    expect(mounted.get('output[aria-atomic="true"]').element).toBe(node)
     expect(node.textContent).toBe('')
   })
   it('renders labeled native descriptors as text and never fills saved secret inputs', async () => {

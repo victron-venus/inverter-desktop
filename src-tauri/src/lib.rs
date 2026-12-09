@@ -651,6 +651,99 @@ fn needs_setup(config: &FullConfig, had_saved_config: bool) -> bool {
     !resolve_setup_completed(config, had_saved_config)
 }
 
+/// Read an environment variable, treating blanks as absent.
+#[cfg(desktop)]
+fn env_seed(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// Seed legacy HA/discovery settings from `HA_SERVER` without persisting them.
+#[cfg(desktop)]
+fn seed_server_from_env(config: &mut FullConfig, server: &str) {
+    let url_base = if server.contains("://") {
+        server.to_string()
+    } else {
+        format!("http://{}", server)
+    };
+
+    let host_part = url_base
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let host_only = host_part
+        .split('/')
+        .next()
+        .unwrap_or(host_part)
+        .split(':')
+        .next()
+        .unwrap_or(host_part);
+
+    config.ha_url = Some(format!("http://{}", host_only));
+    config.mqtt_ha_host = Some(host_only.to_string());
+
+    let port = host_part.split(':').nth(1).and_then(|port_str| {
+        port_str
+            .split('/')
+            .next()
+            .unwrap_or(port_str)
+            .parse::<u16>()
+            .ok()
+    });
+    if let Some(port) = port {
+        config.ha_port = Some(port);
+        info!("Config: Parsed port {} from HA_SERVER", port);
+    }
+    info!(
+        "Config: Seeded ha_url={:?}, mqtt_ha_host={:?}",
+        config.ha_url, config.mqtt_ha_host
+    );
+}
+
+/// Auto-fill onboarding settings from environment variables on first run.
+#[cfg(desktop)]
+fn seed_config_from_env(config: &mut FullConfig) {
+    if let Some(server) = env_seed("HA_SERVER") {
+        info!("Config: Found HA_SERVER={}", server);
+        seed_server_from_env(config, &server);
+    }
+    if let Some(token) = env_seed("HA_TOKEN") {
+        info!("Config: Found HA_TOKEN (length={})", token.len());
+        config.ha_longlived_token = Some(token);
+    }
+    if let Some(user) = env_seed("HA_MQTT_USER") {
+        info!("Config: Found HA_MQTT_USER={}", user);
+        config.mqtt_ha_login = Some(user);
+    }
+    if let Some(pwd) = env_seed("HA_MQTT_PWD") {
+        info!("Config: Found HA_MQTT_PWD");
+        config.mqtt_ha_password = Some(pwd);
+    }
+    if config.ha_url.is_some() && config.ha_longlived_token.is_some() {
+        info!("Config: Retaining legacy direct HA preference for optional migration");
+        config.ha_use_direct_api = true;
+    }
+}
+
+/// Backfill legacy defaults, reporting whether an existing install needs a save.
+#[allow(unused_mut)]
+fn backfill_defaults(config: &mut FullConfig, had_saved_config: bool) -> bool {
+    let mut persist = false;
+    #[cfg(desktop)]
+    if config.ha_port.is_none() {
+        config.ha_port = Some(DEFAULT_HA_PORT);
+        persist |= had_saved_config;
+    }
+    if config.mqtt_port == 0 {
+        config.mqtt_port = DEFAULT_MQTT_PORT;
+        persist |= had_saved_config;
+    }
+    #[cfg(desktop)]
+    if config.mqtt_ha_port.is_none() {
+        config.mqtt_ha_port = Some(DEFAULT_MQTT_PORT);
+        persist |= had_saved_config;
+    }
+    persist
+}
+
 #[tauri::command]
 fn get_config(app: tauri::AppHandle) -> Result<FullConfig, String> {
     let _update = CONFIG_UPDATE_GATE
@@ -659,105 +752,18 @@ fn get_config(app: tauri::AppHandle) -> Result<FullConfig, String> {
     let mut config = load_config(&app)?;
 
     let had_saved_config = config_store::has_saved_config(&app)?;
-    #[cfg(desktop)]
-    let is_first_run = !had_saved_config;
 
     // Persist only real migrations / backfills for existing installs — never burn first-run.
     let mut persist = false;
 
+    // Auto-fill from env ONLY on first run (in-memory; wizard must save).
     #[cfg(desktop)]
-    if is_first_run {
+    if !had_saved_config {
         info!("Config: First run detected. Checking environment variables for seeding...");
-        // Auto-fill from env ONLY on first run (in-memory; wizard must save).
-        if let Ok(server) = std::env::var("HA_SERVER") {
-            if !server.is_empty() {
-                info!("Config: Found HA_SERVER={}", server);
-                let url_base = if server.contains("://") {
-                    server.clone()
-                } else {
-                    format!("http://{}", server)
-                };
-
-                let host_part = url_base
-                    .trim_start_matches("http://")
-                    .trim_start_matches("https://");
-                let host_only = host_part
-                    .split('/')
-                    .next()
-                    .unwrap_or(host_part)
-                    .split(':')
-                    .next()
-                    .unwrap_or(host_part);
-
-                config.ha_url = Some(format!("http://{}", host_only));
-                config.mqtt_ha_host = Some(host_only.to_string());
-
-                if let Some(port_str) = host_part.split(':').nth(1) {
-                    if let Ok(port) = port_str
-                        .split('/')
-                        .next()
-                        .unwrap_or(port_str)
-                        .parse::<u16>()
-                    {
-                        config.ha_port = Some(port);
-                        info!("Config: Parsed port {} from HA_SERVER", port);
-                    }
-                }
-                info!(
-                    "Config: Seeded ha_url={:?}, mqtt_ha_host={:?}",
-                    config.ha_url, config.mqtt_ha_host
-                );
-            }
-        }
-
-        if let Ok(token) = std::env::var("HA_TOKEN") {
-            if !token.is_empty() {
-                info!("Config: Found HA_TOKEN (length={})", token.len());
-                config.ha_longlived_token = Some(token);
-            }
-        }
-
-        if let Ok(user) = std::env::var("HA_MQTT_USER") {
-            if !user.is_empty() {
-                info!("Config: Found HA_MQTT_USER={}", user);
-                config.mqtt_ha_login = Some(user);
-            }
-        }
-
-        if let Ok(pwd) = std::env::var("HA_MQTT_PWD") {
-            if !pwd.is_empty() {
-                info!("Config: Found HA_MQTT_PWD");
-                config.mqtt_ha_password = Some(pwd);
-            }
-        }
-
-        if config.ha_url.is_some() && config.ha_longlived_token.is_some() {
-            info!("Config: Retaining legacy direct HA preference for optional migration");
-            config.ha_use_direct_api = true;
-        }
+        seed_config_from_env(&mut config);
     }
 
-    // Default values if missing (backward compatibility)
-    #[cfg(desktop)]
-    if config.ha_port.is_none() {
-        config.ha_port = Some(DEFAULT_HA_PORT);
-        if had_saved_config {
-            persist = true;
-        }
-    }
-    if config.mqtt_port == 0 {
-        config.mqtt_port = DEFAULT_MQTT_PORT;
-        if had_saved_config {
-            persist = true;
-        }
-    }
-    #[cfg(desktop)]
-    if config.mqtt_ha_port.is_none() {
-        config.mqtt_ha_port = Some(DEFAULT_MQTT_PORT);
-        if had_saved_config {
-            persist = true;
-        }
-    }
+    persist |= backfill_defaults(&mut config, had_saved_config);
 
     // Migrate existing installs: do not show wizard for users who already have config.
     if resolve_setup_completed(&config, had_saved_config) && !config.setup_completed {
@@ -826,6 +832,43 @@ fn preserve_private_camera_config(
     Ok(())
 }
 
+/// Validate and normalise a submitted config against the stored one.
+fn prepare_saved_config(
+    app: &tauri::AppHandle,
+    config: &mut FullConfig,
+    previous: &FullConfig,
+    desktop_plugins_expected: Option<&[plugin_config::DesktopPluginConfig]>,
+) -> Result<(), String> {
+    auth::require_session(app)?;
+    auth_password::prepare_save(config, previous)?;
+    // Password derivation runs in the enclosing IPC spawn_blocking handler.
+    // A session can expire or be revoked while it runs.
+    auth::require_session(app)?;
+    plugin_config::reconcile_for_save(
+        &mut config.desktop_plugins,
+        &previous.desktop_plugins,
+        desktop_plugins_expected,
+    )?;
+    preserve_private_camera_config(config, previous)?;
+    config.modules =
+        module_config::merge_for_save(std::mem::take(&mut config.modules), &previous.modules)?;
+    auth::validate_policy(config)?;
+    // Any explicit save (wizard or Config UI) completes first-run setup.
+    config.setup_completed = true;
+    Ok(())
+}
+
+#[cfg(desktop)]
+fn notify_plugins_of_config_change(
+    app: &tauri::AppHandle,
+    previous: &FullConfig,
+    config: &FullConfig,
+) {
+    if previous.desktop_plugins != config.desktop_plugins {
+        plugins::bridge::configuration_changed(app);
+    }
+}
+
 #[tauri::command]
 fn save_config(
     app: tauri::AppHandle,
@@ -837,30 +880,19 @@ fn save_config(
         .lock()
         .map_err(|_| "Config update lock failed")?;
     let previous = load_config(&app)?;
-    auth::require_session(&app)?;
-    auth_password::prepare_save(&mut config, &previous)?;
-    // Password derivation runs in the enclosing IPC spawn_blocking handler.
-    // A session can expire or be revoked while it runs.
-    auth::require_session(&app)?;
-    plugin_config::reconcile_for_save(
-        &mut config.desktop_plugins,
-        &previous.desktop_plugins,
+    prepare_saved_config(
+        &app,
+        &mut config,
+        &previous,
         desktop_plugins_expected.as_deref(),
     )?;
-    preserve_private_camera_config(&mut config, &previous)?;
-    config.modules = module_config::merge_for_save(config.modules, &previous.modules)?;
-    auth::validate_policy(&config)?;
-    // Any explicit save (wizard or Config UI) completes first-run setup.
-    config.setup_completed = true;
     #[cfg(desktop)]
     plugins::bridge::save_configuration(&app, &window, &previous, &config)?;
     #[cfg(mobile)]
     save_config_encrypted(&app, &config)?;
     auth::revoke_if_policy_changed(&app, &previous, &config)?;
     #[cfg(desktop)]
-    if previous.desktop_plugins != config.desktop_plugins {
-        plugins::bridge::configuration_changed(&app);
-    }
+    notify_plugins_of_config_change(&app, &previous, &config);
     Ok(())
 }
 
@@ -1609,6 +1641,300 @@ fn set_window_hidden(hidden: bool, mqtt_client: State<'_, MqttState>) {
 #[cfg(desktop)]
 use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
 
+#[cfg(desktop)]
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = app.emit("window-shown", ());
+    }
+}
+
+#[cfg(desktop)]
+fn tray_menu_event(app: &tauri::AppHandle, id: &str) {
+    match id {
+        "show" => show_main_window(app),
+        "config" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = open_config_window(app).await;
+            });
+        }
+        "quit" => app.exit(0),
+        _ => {}
+    }
+}
+
+#[cfg(desktop)]
+fn tray_click_event(app: &tauri::AppHandle, event: TrayIconEvent) {
+    if let TrayIconEvent::Click {
+        button: MouseButton::Left,
+        ..
+    } = event
+    {
+        show_main_window(app);
+    }
+}
+
+#[cfg(desktop)]
+fn install_app_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
+    // Setup app menu with About, Edit and Window menus
+    let about_item = MenuItem::with_id(app, "about", "About Inverter Desktop", true, None::<&str>)?;
+    let app_submenu = Submenu::with_items(
+        app,
+        "Inverter Desktop",
+        true,
+        &[
+            &about_item,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, Some("Quit"))?,
+        ],
+    )?;
+
+    let edit_submenu = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+
+    let window_submenu = Submenu::with_items(
+        app,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, None)?,
+        ],
+    )?;
+
+    let menu = Menu::with_items(app, &[&app_submenu, &edit_submenu, &window_submenu])?;
+    app.set_menu(menu)?;
+    Ok(())
+}
+
+#[cfg(desktop)]
+fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    info!("Building system tray...");
+    let tray_menu = tauri::menu::Menu::with_items(
+        app,
+        &[
+            &tauri::menu::MenuItem::with_id(app, "show", "Show Dashboard", true, None::<&str>)?,
+            &tauri::menu::MenuItem::with_id(app, "config", "Settings...", true, None::<&str>)?,
+            &tauri::menu::PredefinedMenuItem::separator(app)?,
+            &tauri::menu::MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?,
+        ],
+    )?;
+    TrayIconBuilder::with_id("main-tray")
+        .tooltip("Inverter Desktop")
+        .icon({
+            #[cfg(target_os = "macos")]
+            {
+                let (rgba, w, h) = tray_icon::render(None, None);
+                tauri::image::Image::new_owned(rgba, w, h)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let img = image::load_from_memory(include_bytes!("../icons/icon.png"))
+                    .expect("Failed to load tray icon")
+                    .into_rgba8();
+                let (w, h) = img.dimensions();
+                tauri::image::Image::new_owned(img.into_raw(), w, h)
+            }
+        })
+        .menu(&tray_menu)
+        .on_menu_event(|app, event| tray_menu_event(app, event.id.as_ref()))
+        .on_tray_icon_event(|tray, event| tray_click_event(tray.app_handle(), event))
+        .build(app)?;
+    info!("Tray icon built successfully.");
+    Ok(())
+}
+
+#[cfg(desktop)]
+fn update_tray_once(
+    app: &tauri::AppHandle,
+    mqtt: &Mutex<Option<MqttClient>>,
+    gateway: &Mutex<Option<GatewayClient>>,
+    low_battery_notified: &mut bool,
+) {
+    let state = {
+        // Same preference as get_state: IGW exclusive mode stops
+        // LAN MQTT, so the menu-bar sparkline must read GatewayState
+        // or solar/grid bars stay blank while the dashboard is live.
+        // Poisoned lock is not a broken client: keep going.
+        let gw = gateway.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ref client) = *gw {
+            Some(client.get_state())
+        } else {
+            drop(gw);
+            let guard = mqtt.lock().unwrap_or_else(|p| p.into_inner());
+            guard.as_ref().map(|c| c.get_state())
+        }
+    };
+    if let Some(s) = state {
+        let solar = s.solar_total.unwrap_or(0.0) / 1000.0;
+        let batt = s.battery_soc.unwrap_or(0.0);
+        let grid_reading = s.gt.map(|v| v / 1000.0);
+        let grid = grid_reading.unwrap_or(0.0);
+        let tip = format!(
+            "PV {:.1}kW  Battery {:.0}%  Grid {:+.1}kW",
+            solar, batt, grid
+        );
+        if let Some(tray) = app.tray_by_id("main-tray") {
+            #[cfg(target_os = "macos")]
+            {
+                let (rgba, w, h) = tray_icon::render(s.solar_total, s.gt);
+                let tauri_img = tauri::image::Image::new_owned(rgba, w, h);
+                let _ = tray.set_title(None::<&str>);
+                if let Err(e) = tray.set_icon(Some(tauri_img)) {
+                    log::warn!("Tray set_icon failed: {e}");
+                }
+            }
+            if let Err(e) = tray.set_tooltip(Some(&tip)) {
+                log::warn!("Tray set_tooltip failed: {e}");
+            }
+        }
+
+        // Check for critical alerts
+        use tauri_plugin_notification::NotificationExt;
+
+        // Low battery alert (< 20%)
+        if batt > 0.0 && batt < 20.0 {
+            if !*low_battery_notified {
+                let _ = app
+                    .notification()
+                    .builder()
+                    .title("Inverter Desktop - Low Battery")
+                    .body(format!("Battery SoC dropped to {:.0}%!", batt))
+                    .show();
+                *low_battery_notified = true;
+            }
+        } else {
+            *low_battery_notified = false;
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn spawn_tray_updates(app: &tauri::AppHandle) {
+    // Background task: update tray icon with live inverter state
+    // macOS: renders custom bar-chart icon + tooltip
+    // Other platforms: updates tooltip text only (no system font dependency)
+    // Also monitors for critical alerts: low battery SoC, grid disconnection
+    let mqtt_for_tray = app.state::<MqttState>().0.clone();
+    let gateway_for_tray = app.state::<GatewayState>().0.clone();
+    let app_for_tray = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(1500));
+        // After sleep/wake, don't fire a burst of catch-up renders.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Track notification state to avoid spam
+        let mut low_battery_notified = false;
+        // One tray update. The loop below catches panics so a single
+        // bad tick can't silently kill the whole tray task.
+        let mut update_tray = || {
+            update_tray_once(
+                &app_for_tray,
+                &mqtt_for_tray,
+                &gateway_for_tray,
+                &mut low_battery_notified,
+            )
+        };
+        loop {
+            interval.tick().await;
+            if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut update_tray))
+            {
+                let msg = p
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| p.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown panic");
+                log::error!("Tray update tick panicked: {msg}");
+            }
+        }
+    });
+}
+
+#[cfg(desktop)]
+fn install_window_events(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    // Close / Minimize → hide (keep app running in menu bar) + notification
+    let window_hide = window.clone();
+    let app_handle_hide = app.clone();
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            let _ = window_hide.hide();
+            let _ = app_handle_hide.emit("window-hidden", ());
+            use tauri_plugin_notification::NotificationExt;
+            let _ = app_handle_hide
+                .notification()
+                .builder()
+                .title("Inverter Desktop")
+                .body("Continuing to work in background, minimized to tray")
+                .show();
+        }
+        WindowEvent::Focused(false) => {
+            // macOS: Accessory mode has no dock icon, so minimize to dock is useless.
+            // Convert minimize to hide-to-tray instead.
+            #[cfg(target_os = "macos")]
+            if let Ok(true) = window_hide.is_minimized() {
+                let _ = window_hide.unminimize();
+                let _ = window_hide.hide();
+                let _ = app_handle_hide.emit("window-hidden", ());
+                use tauri_plugin_notification::NotificationExt;
+                let _ = app_handle_hide
+                    .notification()
+                    .builder()
+                    .title("Inverter Desktop")
+                    .body("Continuing to work in background, minimized to tray")
+                    .show();
+            }
+            let _ = app_handle_hide.emit("window-blurred", ());
+        }
+        WindowEvent::Focused(true) => {
+            let _ = app_handle_hide.emit("window-focused", ());
+        }
+        _ => {}
+    });
+}
+
+#[cfg(desktop)]
+fn install_menu_events(app: &tauri::AppHandle) {
+    // Handle app menu events
+    app.on_menu_event(move |app_handle, event| {
+        if event.id.as_ref() == "about" {
+            // Already open? Bring it to front instead of failing on duplicate label.
+            if let Some(window) = app_handle.get_webview_window("about") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            } else {
+                let _ = tauri::WebviewWindowBuilder::new(
+                    app_handle,
+                    "about",
+                    tauri::WebviewUrl::App("about".into()),
+                )
+                .title("About Inverter Desktop")
+                .inner_size(ABOUT_WINDOW_W, ABOUT_WINDOW_H)
+                .resizable(false)
+                .center()
+                .focused(true)
+                .build();
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mqtt_state = MqttState(Arc::new(Mutex::new(None)));
@@ -1775,223 +2101,9 @@ pub fn run() {
 
             #[cfg(desktop)]
             {
-                // Setup app menu with About, Edit and Window menus
-                let about_item =
-                    MenuItem::with_id(app, "about", "About Inverter Desktop", true, None::<&str>)?;
-                let app_submenu = Submenu::with_items(
-                    app,
-                    "Inverter Desktop",
-                    true,
-                    &[
-                        &about_item,
-                        &PredefinedMenuItem::separator(app)?,
-                        &PredefinedMenuItem::quit(app, Some("Quit"))?,
-                    ],
-                )?;
-
-                let edit_submenu = Submenu::with_items(
-                    app,
-                    "Edit",
-                    true,
-                    &[
-                        &PredefinedMenuItem::undo(app, None)?,
-                        &PredefinedMenuItem::redo(app, None)?,
-                        &PredefinedMenuItem::separator(app)?,
-                        &PredefinedMenuItem::cut(app, None)?,
-                        &PredefinedMenuItem::copy(app, None)?,
-                        &PredefinedMenuItem::paste(app, None)?,
-                        &PredefinedMenuItem::select_all(app, None)?,
-                    ],
-                )?;
-
-                let window_submenu = Submenu::with_items(
-                    app,
-                    "Window",
-                    true,
-                    &[
-                        &PredefinedMenuItem::minimize(app, None)?,
-                        &PredefinedMenuItem::separator(app)?,
-                        &PredefinedMenuItem::close_window(app, None)?,
-                    ],
-                )?;
-
-                let menu = Menu::with_items(app, &[&app_submenu, &edit_submenu, &window_submenu])?;
-                app.set_menu(menu)?;
-
-                // Setup system tray with configuration menu
-                info!("Building system tray...");
-                TrayIconBuilder::with_id("main-tray")
-                    .tooltip("Inverter Desktop")
-                    .icon({
-                        #[cfg(target_os = "macos")]
-                        {
-                            let (rgba, w, h) = tray_icon::render(None, None);
-                            tauri::image::Image::new_owned(rgba, w, h)
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            let img = image::load_from_memory(include_bytes!("../icons/icon.png"))
-                                .expect("Failed to load tray icon")
-                                .into_rgba8();
-                            let (w, h) = img.dimensions();
-                            tauri::image::Image::new_owned(img.into_raw(), w, h)
-                        }
-                    })
-                    .menu(&tauri::menu::Menu::with_items(
-                        app,
-                        &[
-                            &tauri::menu::MenuItem::with_id(
-                                app,
-                                "show",
-                                "Show Dashboard",
-                                true,
-                                None::<&str>,
-                            )?,
-                            &tauri::menu::MenuItem::with_id(
-                                app,
-                                "config",
-                                "Settings...",
-                                true,
-                                None::<&str>,
-                            )?,
-                            &tauri::menu::PredefinedMenuItem::separator(app)?,
-                            &tauri::menu::MenuItem::with_id(
-                                app,
-                                "quit",
-                                "Quit",
-                                true,
-                                None::<&str>,
-                            )?,
-                        ],
-                    )?)
-                    .on_menu_event(|app, event| match event.id.as_ref() {
-                        "show" => {
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.unminimize();
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                                let _ = app.emit("window-shown", ());
-                            }
-                        }
-                        "config" => {
-                            let app = app.clone();
-                            tauri::async_runtime::spawn(async move {
-                                let _ = open_config_window(app).await;
-                            });
-                        }
-                        "quit" => {
-                            app.exit(0);
-                        }
-                        _ => {}
-                    })
-                    .on_tray_icon_event(|tray, event| {
-                        if let TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            ..
-                        } = event
-                        {
-                            let app = tray.app_handle();
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.unminimize();
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                                let _ = app.emit("window-shown", ());
-                            }
-                        }
-                    })
-                    .build(app)?;
-                info!("Tray icon built successfully.");
-
-                // Background task: update tray icon with live inverter state
-                // macOS: renders custom bar-chart icon + tooltip
-                // Other platforms: updates tooltip text only (no system font dependency)
-                // Also monitors for critical alerts: low battery SoC, grid disconnection
-                {
-                    let mqtt_for_tray = app.state::<MqttState>().0.clone();
-                    let gateway_for_tray = app.state::<GatewayState>().0.clone();
-                    let app_for_tray = app.handle().clone();
-                    tauri::async_runtime::spawn(async move {
-                        let mut interval = tokio::time::interval(Duration::from_millis(1500));
-                        // After sleep/wake, don't fire a burst of catch-up renders.
-                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        // Track notification state to avoid spam
-                        let mut low_battery_notified = false;
-                        // One tray update. The loop below catches panics so a single
-                        // bad tick can't silently kill the whole tray task.
-                        let mut update_tray = || {
-                            let state = {
-                                // Same preference as get_state: IGW exclusive mode stops
-                                // LAN MQTT, so the menu-bar sparkline must read GatewayState
-                                // or solar/grid bars stay blank while the dashboard is live.
-                                // Poisoned lock is not a broken client: keep going.
-                                let gw = gateway_for_tray.lock().unwrap_or_else(|p| p.into_inner());
-                                if let Some(ref client) = *gw {
-                                    Some(client.get_state())
-                                } else {
-                                    drop(gw);
-                                    let guard =
-                                        mqtt_for_tray.lock().unwrap_or_else(|p| p.into_inner());
-                                    guard.as_ref().map(|c| c.get_state())
-                                }
-                            };
-                            if let Some(s) = state {
-                                let solar = s.solar_total.unwrap_or(0.0) / 1000.0;
-                                let batt = s.battery_soc.unwrap_or(0.0);
-                                let grid_reading = s.gt.map(|v| v / 1000.0);
-                                let grid = grid_reading.unwrap_or(0.0);
-                                let tip = format!(
-                                    "PV {:.1}kW  Battery {:.0}%  Grid {:+.1}kW",
-                                    solar, batt, grid
-                                );
-                                if let Some(tray) = app_for_tray.tray_by_id("main-tray") {
-                                    #[cfg(target_os = "macos")]
-                                    {
-                                        let (rgba, w, h) = tray_icon::render(s.solar_total, s.gt);
-                                        let tauri_img = tauri::image::Image::new_owned(rgba, w, h);
-                                        let _ = tray.set_title(None::<&str>);
-                                        if let Err(e) = tray.set_icon(Some(tauri_img)) {
-                                            log::warn!("Tray set_icon failed: {e}");
-                                        }
-                                    }
-                                    if let Err(e) = tray.set_tooltip(Some(&tip)) {
-                                        log::warn!("Tray set_tooltip failed: {e}");
-                                    }
-                                }
-
-                                // Check for critical alerts
-                                use tauri_plugin_notification::NotificationExt;
-
-                                // Low battery alert (< 20%)
-                                if batt > 0.0 && batt < 20.0 {
-                                    if !low_battery_notified {
-                                        let _ = app_for_tray
-                                            .notification()
-                                            .builder()
-                                            .title("Inverter Desktop - Low Battery")
-                                            .body(format!("Battery SoC dropped to {:.0}%!", batt))
-                                            .show();
-                                        low_battery_notified = true;
-                                    }
-                                } else {
-                                    low_battery_notified = false;
-                                }
-                            }
-                        };
-                        loop {
-                            interval.tick().await;
-                            if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                &mut update_tray,
-                            )) {
-                                let msg = p
-                                    .downcast_ref::<String>()
-                                    .map(String::as_str)
-                                    .or_else(|| p.downcast_ref::<&str>().copied())
-                                    .unwrap_or("unknown panic");
-                                log::error!("Tray update tick panicked: {msg}");
-                            }
-                        }
-                    });
-                }
+                install_app_menu(app.handle())?;
+                build_tray(app.handle())?;
+                spawn_tray_updates(app.handle());
             }
 
             // Connection is owned by the frontend (`connectMqtt` /
@@ -2003,47 +2115,7 @@ pub fn run() {
             let window = app.get_webview_window("main").unwrap();
 
             #[cfg(desktop)]
-            {
-                // Close / Minimize → hide (keep app running in menu bar) + notification
-                let window_hide = window.clone();
-                let app_handle_hide = app.handle().clone();
-                window.on_window_event(move |event| match event {
-                    WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        let _ = window_hide.hide();
-                        let _ = app_handle_hide.emit("window-hidden", ());
-                        use tauri_plugin_notification::NotificationExt;
-                        let _ = app_handle_hide
-                            .notification()
-                            .builder()
-                            .title("Inverter Desktop")
-                            .body("Continuing to work in background, minimized to tray")
-                            .show();
-                    }
-                    WindowEvent::Focused(false) => {
-                        // macOS: Accessory mode has no dock icon, so minimize to dock is useless.
-                        // Convert minimize to hide-to-tray instead.
-                        #[cfg(target_os = "macos")]
-                        if let Ok(true) = window_hide.is_minimized() {
-                            let _ = window_hide.unminimize();
-                            let _ = window_hide.hide();
-                            let _ = app_handle_hide.emit("window-hidden", ());
-                            use tauri_plugin_notification::NotificationExt;
-                            let _ = app_handle_hide
-                                .notification()
-                                .builder()
-                                .title("Inverter Desktop")
-                                .body("Continuing to work in background, minimized to tray")
-                                .show();
-                        }
-                        let _ = app_handle_hide.emit("window-blurred", ());
-                    }
-                    WindowEvent::Focused(true) => {
-                        let _ = app_handle_hide.emit("window-focused", ());
-                    }
-                    _ => {}
-                });
-            }
+            install_window_events(app.handle(), &window);
 
             window.show().unwrap();
 
@@ -2055,31 +2127,7 @@ pub fn run() {
             }
 
             #[cfg(desktop)]
-            {
-                // Handle app menu events
-                app.on_menu_event(move |app_handle, event| {
-                    if event.id.as_ref() == "about" {
-                        // Already open? Bring it to front instead of failing on duplicate label.
-                        if let Some(window) = app_handle.get_webview_window("about") {
-                            let _ = window.unminimize();
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        } else {
-                            let _ = tauri::WebviewWindowBuilder::new(
-                                app_handle,
-                                "about",
-                                tauri::WebviewUrl::App("about".into()),
-                            )
-                            .title("About Inverter Desktop")
-                            .inner_size(ABOUT_WINDOW_W, ABOUT_WINDOW_H)
-                            .resizable(false)
-                            .center()
-                            .focused(true)
-                            .build();
-                        }
-                    }
-                });
-            }
+            install_menu_events(app.handle());
 
             info!("Setup block completed successfully.");
             Ok(())

@@ -72,7 +72,7 @@ export function createRetainedPluginData(fallbackError: () => string, canUse: ()
       }
       while (requested && opened.value && canUse()) {
         requested = false
-        await read(generation)
+        await read(generation) // NOSONAR - sequential drain coalesces refresh requests between reads
       }
     } finally {
       operation = undefined

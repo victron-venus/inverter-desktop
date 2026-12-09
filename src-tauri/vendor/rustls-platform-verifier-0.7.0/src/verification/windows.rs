@@ -410,7 +410,7 @@ impl CertEngine {
         let res = unsafe { CertCreateCertificateChainEngine(config, &mut engine) };
 
         #[allow(clippy::as_conversions)]
-        let engine = call_with_last_error(|| match NonNull::new(engine as *mut c_void) {
+        let engine = call_with_last_error(|| match NonNull::new(engine) {
             Some(c) if res == TRUE => Some(c),
             _ => None,
         })?;
