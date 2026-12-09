@@ -526,6 +526,21 @@ def _path(root: str | Path, name: str) -> Path:
     return path
 
 
+def _confined_input(root: str | Path, value: Path, label: str) -> Path:
+    """Resolve a caller-selected metadata input inside the frozen checkout."""
+    root = Path(root).resolve(strict=True)
+    candidate = value if value.is_absolute() else root / value
+    require(".." not in candidate.parts,
+            f"{label} must not traverse parent directories")
+    resolved = candidate.resolve(strict=True)
+    require(resolved.is_relative_to(root), f"{label} must stay inside the checkout")
+    # Ignore aliases above the checkout but refuse caller symlinks within it.
+    for component in (candidate, *candidate.parents):
+        require(not (component.is_symlink() and component.resolve().is_relative_to(root)),
+                f"{label} must not contain a symlink")
+    return _path(root, resolved.relative_to(root).as_posix())
+
+
 def _get(data, path):
     current = data
     for key in path:
@@ -1815,17 +1830,11 @@ def main(argv=None):  # pylint: disable=too-many-locals
     options = parser.parse_args(args)
     try:
         root = options.root.resolve(strict=True)
-        policy_path = (
-            options.policy if options.policy.is_absolute() else root / options.policy
-        )
-        policy = json.loads(policy_path.read_bytes())
+        policy = json.loads(_confined_input(root, options.policy, "policy path").read_bytes())
         if options.command == "check-base":
             result = check_base_versions(root, policy, options.version)
         else:
-            plan_path = (
-                options.plan if options.plan.is_absolute() else root / options.plan
-            )
-            plan = json.loads(plan_path.read_bytes())
+            plan = json.loads(_confined_input(root, options.plan, "plan path").read_bytes())
             validate_plan(plan, policy)
             verify_checkout(root, policy, plan)
             result = sync_versions(root, policy, plan, check=options.check)
