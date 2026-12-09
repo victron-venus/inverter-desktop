@@ -351,6 +351,87 @@ def require_isolated_namespaces(result):
             'Forbidden runtime environment')
 
 
+def preflight(result, left):
+    """Resolve the screenshot tool and prove nested namespaces work before launch."""
+    result['phase'] = 'screenshot-runtime-preflight'
+    screenshot_args = screenshot_command()
+    result['screenshot_binary'] = screenshot_args[0]
+    result['phase'] = 'namespace-preflight'
+    # Test the same namespace facilities WebKit needs; never disable its sandbox.
+    nested = subprocess.run(['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--unshare-net',
+                             '--ro-bind', '/', '/', '--proc', '/proc', '--',
+                             sys.executable, '-c',
+                             'import os; print(os.readlink("/proc/self/ns/net"))'],
+                            capture_output=True, timeout=left(8), check=True)
+    require(nested.stdout.decode().strip() != result['net_namespace'], 'Nested network namespace unavailable')
+    result['nested_namespace_preflight'] = True
+    return screenshot_args
+
+
+def start_display_session(launch, left, result):
+    """Start the private X server and keyring on the disposable session bus."""
+    result['phase'] = 'private-display-and-keyring'
+    xvfb = launch(['Xvfb', ':99', '-screen', '0', '1280x900x24', '-nolisten', 'tcp'], 'xvfb.log')
+    while not Path('/tmp/.X11-unix/X99').exists():
+        require(xvfb.poll() is None, 'Xvfb exited')
+        left(1)
+        time.sleep(.05)
+    keyring = launch(['gnome-keyring-daemon', '--foreground', '--unlock', '--components=secrets',
+                      '--control-directory=/home/smoke/runtime/keyring'], 'keyring.log',
+                     stdin=subprocess.PIPE)
+    keyring.stdin.write(os.urandom(24).hex().encode())
+    keyring.stdin.close()
+    # Confirm only the disposable session's Secret Service. No host bus is mounted.
+    subprocess.run(['gdbus', 'wait', '--session', '--timeout', '10', 'org.freedesktop.secrets'],
+                   check=True, timeout=left(12), stdout=subprocess.DEVNULL)
+
+
+def start_application(launch, left, result):
+    """Launch the exact package executable and return it with its path."""
+    executable = Path('/package/usr/bin/inverter-dashboard')
+    require(executable.is_file() and not executable.is_symlink(), 'Exact package executable missing')
+    result['memfd_limit_probe'] = memfd_limit_probe(left(5))
+    result['phase'] = 'application-readiness'
+    app = launch([str(executable)], 'application.log', stdin=subprocess.DEVNULL,
+                 cwd=SMOKE_HOME)
+    return app, executable
+
+
+def await_rendered(app, executable, left, screenshot_args, result):
+    """Wait for readiness and record the accepted render evidence."""
+    _, screenshot, color_count = wait_for_rendered(app, left, screenshot_args, result)
+    result.update(ready=True, rendered_heading_colors=color_count, expected_text=list(EXPECTED),
+                  executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest(),
+                  screenshot_sha256=hashlib.sha256(screenshot).hexdigest())
+
+
+def record_cleanup(result, app, children, readers, streams, deadline):
+    """Stop every child, capture logs and write the evidence document."""
+    if app is not None:
+        result['app_before_cleanup'] = exit_status(app.poll())
+    for process in reversed(children):
+        stop(process)
+    result['log_readers_stopped'] = stop_log_readers(readers)
+    result['log_captures'] = [{k: v for k, v in state.items() if k != 'stop_at'}
+                              for _, state in readers]
+    if not result['log_readers_stopped']:
+        result['ready'] = False
+    for stream in streams:
+        if not stream.closed and result['log_readers_stopped']:
+            stream.close()
+    if app is not None:
+        result['app_after_cleanup'] = exit_status(app.returncode)
+    if not result['ready']:
+        try:
+            result['profile_log_evidence'] = profile_log_evidence(SMOKE_HOME)
+        except OSError as error:
+            result['profile_log_evidence'] = {'error_type': type(error).__name__, 'errno': error.errno}
+    result['app_reaped'] = bool(children) and all(p.returncode is not None for p in children)
+    result['elapsed_seconds'] = round(120 - (deadline - time.monotonic()), 3)
+    result['deadline_seconds'] = 120
+    (EVIDENCE / 'inside-result.json').write_text(json.dumps(result, indent=2) + '\n')
+
+
 def main():
     require(os.geteuid() != 0, "Application must run as an unprivileged user")
     interfaces = network_interfaces()
@@ -384,69 +465,15 @@ def main():
         return process
 
     try:
-        result['phase'] = 'screenshot-runtime-preflight'
-        screenshot_args = screenshot_command()
-        result['screenshot_binary'] = screenshot_args[0]
-        result['phase'] = 'namespace-preflight'
-        # Test the same namespace facilities WebKit needs; never disable its sandbox.
-        nested = subprocess.run(['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--unshare-net',
-                                 '--ro-bind', '/', '/', '--proc', '/proc', '--',
-                                 sys.executable, '-c',
-                                 'import os; print(os.readlink("/proc/self/ns/net"))'],
-                                capture_output=True, timeout=left(8), check=True)
-        require(nested.stdout.decode().strip() != result['net_namespace'], 'Nested network namespace unavailable')
-        result['nested_namespace_preflight'] = True
-        result['phase'] = 'private-display-and-keyring'
-        xvfb = launch(['Xvfb', ':99', '-screen', '0', '1280x900x24', '-nolisten', 'tcp'], 'xvfb.log')
-        while not Path('/tmp/.X11-unix/X99').exists():
-            require(xvfb.poll() is None, 'Xvfb exited')
-            left(1)
-            time.sleep(.05)
-        keyring = launch(['gnome-keyring-daemon', '--foreground', '--unlock', '--components=secrets',
-                          '--control-directory=/home/smoke/runtime/keyring'], 'keyring.log',
-                         stdin=subprocess.PIPE)
-        keyring.stdin.write(os.urandom(24).hex().encode())
-        keyring.stdin.close()
-        # Confirm only the disposable session's Secret Service. No host bus is mounted.
-        subprocess.run(['gdbus', 'wait', '--session', '--timeout', '10', 'org.freedesktop.secrets'],
-                       check=True, timeout=left(12), stdout=subprocess.DEVNULL)
-        executable = Path('/package/usr/bin/inverter-dashboard')
-        require(executable.is_file() and not executable.is_symlink(), 'Exact package executable missing')
-        result['memfd_limit_probe'] = memfd_limit_probe(left(5))
-        result['phase'] = 'application-readiness'
-        app = launch([str(executable)], 'application.log', stdin=subprocess.DEVNULL,
-                     cwd=SMOKE_HOME)
-        _, screenshot, color_count = wait_for_rendered(app, left, screenshot_args, result)
-        result.update(ready=True, rendered_heading_colors=color_count, expected_text=list(EXPECTED),
-                      executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest(),
-                      screenshot_sha256=hashlib.sha256(screenshot).hexdigest())
+        screenshot_args = preflight(result, left)
+        start_display_session(launch, left, result)
+        app, executable = start_application(launch, left, result)
+        await_rendered(app, executable, left, screenshot_args, result)
     except Exception as error:
         result['failure'] = {'type': type(error).__name__, 'message': str(error)[:512]}
         raise
     finally:
-        if app is not None:
-            result['app_before_cleanup'] = exit_status(app.poll())
-        for process in reversed(children):
-            stop(process)
-        result['log_readers_stopped'] = stop_log_readers(readers)
-        result['log_captures'] = [{k: v for k, v in state.items() if k != 'stop_at'}
-                                  for _, state in readers]
-        if not result['log_readers_stopped']:
-            result['ready'] = False
-        for stream in streams:
-            if not stream.closed and result['log_readers_stopped']:
-                stream.close()
-        if app is not None:
-            result['app_after_cleanup'] = exit_status(app.returncode)
-        if not result['ready']:
-            try:
-                result['profile_log_evidence'] = profile_log_evidence(SMOKE_HOME)
-            except OSError as error:
-                result['profile_log_evidence'] = {'error_type': type(error).__name__, 'errno': error.errno}
-        result['app_reaped'] = bool(children) and all(p.returncode is not None for p in children)
-        result['elapsed_seconds'] = round(120 - (deadline - time.monotonic()), 3)
-        result['deadline_seconds'] = 120
-        (EVIDENCE / 'inside-result.json').write_text(json.dumps(result, indent=2) + '\n')
+        record_cleanup(result, app, children, readers, streams, deadline)
     require(result['ready'] and result['app_reaped'] and result['log_readers_stopped']
             and all(row['error'] is None for row in result['log_captures']),
             'Rendered application acceptance failed')

@@ -114,6 +114,20 @@ API_READ_TIMEOUT = 30
 API_READ_ATTEMPTS = 3
 EXECUTING_RUN_WAIT_SECONDS = 300
 
+REQUEST_MODES = {
+    "json": [],
+    # Canonical JSON framing prevents a malformed page body from spoofing
+    # the next --include HTTP header when a later request fails.
+    "pages": ["--paginate", "--jq", "tojson"],
+    "asset": ["-H", "Accept: application/octet-stream"],
+}
+REQUEST_METHOD_FLAGS = {
+    "GET": ["--method", "GET"],
+    "POST": ["--method", "POST"],
+    "PATCH": ["--method", "PATCH"],
+    "PUT": ["--method", "PUT"],
+}
+
 
 class ReleaseError(RuntimeError):
     """A release precondition failed. No retry should overwrite existing data."""
@@ -416,6 +430,41 @@ def github_http_response(stdout: bytes, paginated: bool = False) -> tuple[int, b
     return status, b""
 
 
+def request_body(method: str, body: JSONObject | None) -> JSONObject | None:
+    """Reject a body that does not match its method and confine ledger writes."""
+    require(
+        (method == "GET" and body is None)
+        or (method in {"POST", "PATCH", "PUT"} and isinstance(body, dict)),
+        "API body does not match its method",
+    )
+    if method != "PUT":
+        return body
+    body = cast(JSONObject, body)
+    require(
+        body.get("branch") == "release-version-state"
+        and set(body) <= {"branch", "content", "message", "sha"},
+        "Ledger writes must target the dedicated state branch",
+    )
+    return body
+
+
+def request_mode_args(method: str, mode: str) -> list[str]:
+    """Select the fixed framing flags for a permitted mode."""
+    require(mode in REQUEST_MODES and (mode == "json" or method == "GET"), "Invalid API mode")
+    return list(REQUEST_MODES[mode])
+
+
+def api_endpoint(base: str, path: str, mode: str) -> str:
+    """Join the fixed base and path, adding the page size for paginated reads."""
+    endpoint = f"{base}/{path}".rstrip("/")
+    if mode == "pages":
+        # Large job pages can fail for partially rerun reusable workflows.
+        # Keep --paginate so smaller responses retain the full inventory.
+        page_size = 20 if path.endswith("/jobs") else 100
+        endpoint += ("&" if "?" in endpoint else "?") + f"per_page={page_size}"
+    return endpoint
+
+
 class GitHub:
     """Access one repository through argument-safe gh subprocess calls."""
 
@@ -617,43 +666,12 @@ class GitHub:
     ) -> bytes:
         """Call only allowed REST routes with fixed flags and one positional endpoint."""
         self._require_route(path, method)
-        require(
-            (method == "GET" and body is None)
-            or (method in {"POST", "PATCH", "PUT"} and isinstance(body, dict)),
-            "API body does not match its method",
-        )
-        if method == "PUT":
-            body = cast(JSONObject, body)
-            require(
-                body.get("branch") == "release-version-state"
-                and set(body) <= {"branch", "content", "message", "sha"},
-                "Ledger writes must target the dedicated state branch",
-            )
-        modes = {
-            "json": [],
-            # Canonical JSON framing prevents a malformed page body from spoofing
-            # the next --include HTTP header when a later request fails.
-            "pages": ["--paginate", "--jq", "tojson"],
-            "asset": ["-H", "Accept: application/octet-stream"],
-        }
-        require(
-            mode in modes and (mode == "json" or method == "GET"), "Invalid API mode"
-        )
-        endpoint = f"{self.base}/{path}".rstrip("/")
-        if mode == "pages":
-            # Large job pages can fail for partially rerun reusable workflows.
-            # Keep --paginate so smaller responses retain the full inventory.
-            page_size = 20 if path.endswith("/jobs") else 100
-            endpoint += ("&" if "?" in endpoint else "?") + f"per_page={page_size}"
-        method_args = {
-            "GET": ["--method", "GET"],
-            "POST": ["--method", "POST"],
-            "PATCH": ["--method", "PATCH"],
-            "PUT": ["--method", "PUT"],
-        }[method]
+        body = request_body(method, body)
+        mode_args = request_mode_args(method, mode)
+        endpoint = api_endpoint(self.base, path, mode)
         command = [
             "gh", "api", "--hostname", GITHUB_HOSTNAME, "--include",
-            *method_args, *modes[mode],
+            *REQUEST_METHOD_FLAGS[method], *mode_args,
             *(["--input", "-"] if body is not None else []),
             "--", endpoint,
         ]

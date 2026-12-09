@@ -116,38 +116,55 @@ def validate_tar_end(raw):
     raise RuntimeError('Missing tar end markers')
 
 
+def stripped_member_name(member):
+    """Package entries may carry leading ./ components; strip only those."""
+    name = member.name
+    while name.startswith('./'):
+        name = name[2:]
+    return name
+
+
+def require_safe_member(member, name, seen):
+    """Validate one archive entry and record its name."""
+    path = PurePosixPath(name)
+    require(not path.is_absolute() and '..' not in path.parts and name == path.as_posix(),
+            'Unsafe package path')
+    require(name not in seen and len(seen) < 4096, 'Duplicate or excessive package entries')
+    seen.add(name)
+    require(member.isdir() or member.isfile(), 'Links and special package entries are not allowed')
+    require(member.mode in (0o644, 0o755), 'Unexpected package permissions')
+    return path
+
+
+def write_member(archive, member, target):
+    """Bounded copy of one regular file member, created exclusively."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with archive.extractfile(member) as source, target.open('xb') as output:
+        remaining = member.size
+        while remaining:
+            chunk = source.read(min(1024 * 1024, remaining))
+            require(chunk, 'Truncated tar payload')
+            output.write(chunk)
+            remaining -= len(chunk)
+    target.chmod(member.mode)
+
+
 def extract(deb, destination):
     destination.mkdir(exist_ok=False)
     seen, total = set(), 0
     with tarfile.open(fileobj=io.BytesIO(bounded_tar(data_archive(deb))), mode='r:') as archive:
         for member in archive:
-            name = member.name
-            while name.startswith('./'):
-                name = name[2:]
+            name = stripped_member_name(member)
             if name in ('', '.') and member.isdir():
                 continue
-            path = PurePosixPath(name)
-            require(not path.is_absolute() and '..' not in path.parts and name == path.as_posix(),
-                    'Unsafe package path')
-            require(name not in seen and len(seen) < 4096, 'Duplicate or excessive package entries')
-            seen.add(name)
-            require(member.isdir() or member.isfile(), 'Links and special package entries are not allowed')
-            require(member.mode in (0o644, 0o755), 'Unexpected package permissions')
+            path = require_safe_member(member, name, seen)
             target = destination.joinpath(*path.parts)
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)
             else:
                 total += member.size
                 require(0 <= member.size <= MAX_EXPANDED and total <= MAX_EXPANDED, 'Expanded package cap')
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with archive.extractfile(member) as source, target.open('xb') as output:
-                    remaining = member.size
-                    while remaining:
-                        chunk = source.read(min(1024 * 1024, remaining))
-                        require(chunk, 'Truncated tar payload')
-                        output.write(chunk)
-                        remaining -= len(chunk)
-                target.chmod(member.mode)
+                write_member(archive, member, target)
     executable = destination / 'usr/bin/inverter-dashboard'
     require(executable.is_file() and executable.stat().st_mode & 0o111, 'Package executable missing')
     return hashlib.sha256(executable.read_bytes()).hexdigest(), len(seen), total
