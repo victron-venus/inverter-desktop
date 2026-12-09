@@ -204,6 +204,23 @@ def checkout_manifest(requested):
     return expected
 
 
+def checkout_input(requested, label):
+    """Constrain a caller-selected input file to this checkout."""
+    root = CHECKOUT.resolve(strict=True)
+    candidate = Path(requested)
+    candidate = candidate if candidate.is_absolute() else Path.cwd() / candidate
+    if ".." in candidate.parts:
+        raise ValueError(f"{label} must not traverse parent directories")
+    resolved = candidate.resolve(strict=True)
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"{label} must stay inside this checkout")
+    # Permit system aliases above the checkout, but refuse caller symlinks within it.
+    for component in (candidate, *candidate.parents):
+        if component.is_symlink() and component.resolve().is_relative_to(root):
+            raise ValueError(f"{label} must not contain a symlink")
+    return resolved
+
+
 def supported_mobile_target(requested):
     """Select a constant target argument; never forward arbitrary CLI strings."""
     target = MOBILE_TARGETS.get(requested)
@@ -291,9 +308,8 @@ def main():
         )
         if not valid:
             parser.error("--native-library requires a matching mobile --target")
-        verify_native_payload(
-            args.native_library.read_bytes(), str(args.native_library)
-        )
+        native_library = checkout_input(args.native_library, "--native-library")
+        verify_native_payload(native_library.read_bytes(), str(args.native_library))
         targets = {args.target}
     else:
         targets = set()

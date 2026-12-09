@@ -32,6 +32,7 @@ REPORT = "fuzz-report.json"
 RUN_LOG = "run.log"
 SHA_PATTERN = r"[a-f0-9]{40}"
 SHA = re.compile(SHA_PATTERN)
+COMMAND_TOKEN = re.compile(r"[A-Za-z0-9_./:@+=,%~-]+", re.ASCII)
 CORPUS_FILES = 10000
 CORPUS_BYTES = 64 * 1024 * 1024
 
@@ -323,7 +324,20 @@ def split_receipts(receipts: list[dict]) -> tuple[list[dict], list[dict]]:
     return [r for r in receipts if r not in validation], validation
 
 
+def literal_command(command: list[str], limit: int = 64) -> list[str]:
+    """Accept only short argv arrays of inert literal tokens, never shell syntax."""
+    if (
+        not command
+        or len(command) > limit
+        or not all(isinstance(token, str) and COMMAND_TOKEN.fullmatch(token) for token in command)
+    ):
+        raise ValueError("Fuzz commands must be literal argument vectors")
+    return list(command)
+
+
 def execute(command: list[str], cwd: Path, output: Path, timeout: int, isolated: bool) -> tuple[int, float]:
+    # Reproduce the reviewed manifest command as an inert, bounded argv array.
+    command = literal_command(command)
     # Build commands are reviewed source; do not interpolate them into a shell.
     if isolated:
         # Preserve the venv entry point: resolving its symlink selects the base

@@ -91,13 +91,15 @@ def fixture_handler(args, frames):
             self.send_stream(path.endswith("/stall"))
 
         def send_clip(self):
-            """Serve only the explicitly selected disposable MP4 fixture."""
-            data = args.clip.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            """Stream only the explicitly selected disposable MP4 fixture."""
+            with args.clip.open("rb") as source:
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(args.clip.stat().st_size))
+                # Bytes stay opaque media; never let a client sniff a document type.
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.copyfile(source, self.wfile)
 
         def send_static(self):
             """Expose JPEG metadata before delivering its decodable pixels."""
