@@ -58,7 +58,7 @@ async function drainRefreshes() {
       refreshRequested = false
       // Telemetry may outpace IPC. Apply each completed read and coalesce newer
       // events into one follow-up; only an auth/lifecycle change invalidates it.
-      await readGroups()
+      await readGroups() // NOSONAR - sequential drain coalesces refreshes between reads
     }
   } finally {
     refreshing = undefined

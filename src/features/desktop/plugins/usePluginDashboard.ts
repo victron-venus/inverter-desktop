@@ -161,7 +161,7 @@ export function createPluginDashboard() {
       while (refreshRequested && active && authenticated) {
         refreshRequested = false
         // Apply every completed snapshot even when another update is waiting.
-        await readSnapshot(generation)
+        await readSnapshot(generation) // NOSONAR - sequential drain applies each snapshot and coalesces newer events
       }
     } finally {
       refreshing = undefined

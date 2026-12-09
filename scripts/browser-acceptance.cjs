@@ -74,9 +74,9 @@ async function eventually(read, predicate, message) {
   let value
   // Polling stays serial: each observation must finish before the next attempt.
   while (performance.now() < deadline) {
-    value = await read()
+    value = await read() // NOSONAR - deadline polling must observe each read before the next check
     if (predicate(value)) return value
-    await delay(40)
+    await delay(40) // NOSONAR - the retry delay must follow the observation it schedules after
   }
   assert.fail(`${message}: ${JSON.stringify(value)}`)
 }
@@ -158,7 +158,7 @@ async function main() {
       mockIPC(async (command, args = {}) => {
         // Snapshot the payload as native invoke would. `structuredClone` rejects
         // Vue reactive proxies, so JSON serialization mirrors the real boundary.
-        args = JSON.parse(JSON.stringify(args))
+        args = JSON.parse(JSON.stringify(args)) // NOSONAR - reactive proxies are not structured-cloneable; JSON matches native IPC serialisation
         f.calls.push({ command, args })
         switch (command) {
           case 'auth_status': if (f.authFailure) throw new Error('Synthetic settings unavailable'); return { unlocked: f.unlocked }
