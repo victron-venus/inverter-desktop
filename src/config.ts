@@ -1,12 +1,43 @@
+import { featureDefaultConfig } from '@feature-defaults'
 import { invoke } from '@tauri-apps/api/core'
 import { logger } from './logger'
+import type { DashboardControl } from './inverterControl'
 
 /** Default MQTT broker address – configure to match your local setup */
 const DEFAULT_MQTT_HOST = 'Cerbo'
 
+/** Portable package declarations; only desktop interprets or installs them. */
+export interface DesktopPluginArtifact {
+  url: string
+  sha256: string
+  [key: string]: unknown
+}
+
+export interface DesktopPluginConfig {
+  plugin_id: string
+  version: string
+  /** Omission enables the configured plugin; false retains an inactive installation. */
+  enabled?: boolean
+  artifacts: Record<string, DesktopPluginArtifact>
+  [key: string]: unknown
+}
+
+/** Passive module data; core/mobile preserve payloads without interpreting them. */
+export interface ModuleConfig {
+  /** Positive 32-bit integer version of the module's payload schema. */
+  schema_version: number
+  /** Portable, non-secret JSON settings; arbitrary future payload fields are retained. */
+  values: Record<string, unknown>
+  /** Stored only natively; omitted from frontend reads and portable exports. */
+  secrets?: Record<string, string>
+}
+
 export interface AppConfig {
+  modules?: Record<string, ModuleConfig>
   mqtt_host: string
   mqtt_port: number
+  /** TLS with certificate/hostname validation; false permits anonymous LAN MQTT only. */
+  mqtt_tls?: boolean
   mqtt_login?: string | null
   mqtt_password?: string | null
   mqtt_ha_host?: string
@@ -16,13 +47,7 @@ export interface AppConfig {
   ha_longlived_token?: string | null
   ha_url?: string | null
   ha_port?: number | null
-  /**
-   * When URL+token are set, home-device actions (garage, recliner, laundry,
-   * EV, covers, …) use HA REST. Does **not** apply to inverter-control flags
-   * (only_charging, no_feed, house_support, charge_battery,
-   * do_not_supply_charger, set_limit_to_ev_charger, minimize_charging) —
-   * those always publish to Cerbo MQTT `inverter/cmd/toggle`.
-   */
+  /** Passive legacy field. Installed packages receive migrated settings natively. */
   ha_use_direct_api?: boolean
   ha_entities?: Array<{
     id: string
@@ -50,7 +75,8 @@ export interface AppConfig {
   ev_instance?: number
   ha_consumption_clamps?: string[]
   ha_generation_clamps?: string[]
-  header_toggles_config?: Array<{ id: string; label: string; entity: string }>
+  /** Passive migration data for installed Home Assistant plugins; never overrides controller UI. */
+  header_toggles_config?: DashboardControl[]
   color_scheme?: string | null
   portal_id?: string | null
   camera_topic?: string | null
@@ -62,6 +88,8 @@ export interface AppConfig {
    * Example: http://ha:8123/api/camera_proxy/camera.front_door_snapshot
    */
   ring_snapshot_url_template?: string | null
+  /** Retained legacy live-view mappings; migration is native-only. */
+  camera_live_urls?: Record<string, string>
   camera_enabled?: boolean
   show_advanced_settings?: boolean
 
@@ -81,74 +109,49 @@ export interface AppConfig {
   show_ha_media?: boolean
   show_ha_scenes?: boolean
   show_ha_weather?: boolean
-  show_console?: boolean
   auto_start?: boolean
   auth_enabled?: boolean
   auth_username?: string | null
+  /** Write-only password change. Omit/null/empty preserves the stored verifier. */
   auth_password?: string | null
   auth_biometric?: boolean
-  /** Prefer remote inverter-gateway (Cloudflare Access) when enabled */
+  /** Enable an HTTPS inverter-gateway connection */
   gateway_enabled?: boolean
-  /** Public HTTPS base URL (e.g. https://victron.example.com) */
+  /** Local or public HTTPS base URL (e.g. https://gateway.example.com:9151) */
   gateway_url?: string | null
-  /** CF-Access-Client-Id */
+  /** Optional CF-Access-Client-Id; supply both Access fields or neither */
   gateway_access_client_id?: string | null
-  /** CF-Access-Client-Secret */
+  /** Optional CF-Access-Client-Secret; supply both Access fields or neither */
   gateway_access_client_secret?: string | null
   /** Authorization: Bearer (GATEWAY_API_TOKEN) */
   gateway_api_token?: string | null
   /** First-run setup wizard completed (migrated true for existing installs) */
   setup_completed?: boolean
+  /** Preserved on mobile without loading the desktop package lifecycle. */
+  desktop_plugins?: DesktopPluginConfig[]
 }
 
 // Single source of truth for section visibility defaults
 const SHOW_DEFAULTS = {
   show_batteries: true,
   show_solar_production: true,
-  show_active_loads: true,
-  show_daily_stats: true,
+  show_active_loads: false,
+  show_daily_stats: false,
   show_ev: true,
-  show_washer: true,
-  show_dryer: true,
-  show_dishwasher: true,
-  show_home_section: true,
-  show_header_toggles: true,
-  show_ha_sensors: true,
-  show_ha_numbers: true,
-  show_ha_covers: true,
-  show_ha_media: true,
-  show_ha_scenes: true,
-  show_ha_weather: true,
-  show_console: true,
+  show_home_section: false,
+  show_header_toggles: false,
   show_advanced_settings: false,
   auto_start: false,
-  auth_enabled: false,
-  auth_username: null,
-  auth_password: null,
-  auth_biometric: false,
 } as const
 
 const defaultConfig: AppConfig = {
   mqtt_host: DEFAULT_MQTT_HOST,
   mqtt_port: 1883,
+  mqtt_tls: false,
   mqtt_login: null,
   mqtt_password: null,
-  mqtt_ha_host: 'HA',
-  mqtt_ha_port: 1883,
-  mqtt_ha_login: null,
-  mqtt_ha_password: null,
-  ha_longlived_token: null,
-  ha_url: null,
-  ha_port: null,
-  ha_use_direct_api: false,
-  ha_entities: undefined,
-  header_toggles_config: undefined,
   color_scheme: 'dark',
   portal_id: null,
-  camera_topic: 'kerberos/desktop/events',
-  frigate_base_url: null,
-  ring_snapshot_url_template: null,
-  camera_enabled: true,
 
   gateway_enabled: false,
   gateway_url: null,
@@ -157,6 +160,31 @@ const defaultConfig: AppConfig = {
   gateway_api_token: null,
   setup_completed: false,
   ...SHOW_DEFAULTS,
+  ...featureDefaultConfig,
+}
+
+export const sectionKeys = [
+  'show_batteries',
+  'show_solar_production',
+  'show_active_loads',
+  'show_daily_stats',
+  'show_ev',
+  'show_home_section',
+  'show_header_toggles',
+] as const
+
+/** Older stores used null/missing for visible sections. Native migrates these too. */
+export function normalizeConfig(stored: AppConfig): AppConfig {
+  const normalized = { ...defaultConfig, ...stored }
+  for (const key of sectionKeys) normalized[key] = stored[key] ?? true
+  return normalized
+}
+
+/** Initial rendering and settings use the same explicit section defaults. */
+export function sectionVisibility(config: AppConfig | null | undefined) {
+  return Object.fromEntries(
+    sectionKeys.map((key) => [key, config?.[key] ?? defaultConfig[key]])
+  ) as Record<(typeof sectionKeys)[number], boolean>
 }
 
 let config: AppConfig = defaultConfig
@@ -164,7 +192,7 @@ let config: AppConfig = defaultConfig
 export async function getAppConfig(): Promise<AppConfig> {
   try {
     const fetched = await invoke<AppConfig>('get_config')
-    config = { ...defaultConfig, ...fetched }
+    config = normalizeConfig(fetched)
     return config
   } catch (e) {
     logger.error('Failed to load config', e)

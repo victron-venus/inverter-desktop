@@ -1,15 +1,95 @@
 # Inverter Dashboard
 
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/12830/badge)](https://www.bestpractices.dev/en/projects/12830)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![GitHub last commit](https://img.shields.io/github/last-commit/victron-venus/inverter-desktop)](https://github.com/victron-venus/inverter-desktop/commits/main)
 [![Maintenance](https://img.shields.io/badge/Maintained%3F-yes-green.svg)](https://github.com/victron-venus/inverter-desktop/graphs/commit-activity)
 [![CI](https://github.com/victron-venus/inverter-desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/victron-venus/inverter-desktop/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/victron-venus/inverter-desktop/actions/workflows/codeql.yml/badge.svg)](https://github.com/victron-venus/inverter-desktop/actions/workflows/codeql.yml)
-[![OSS-Fuzz](https://img.shields.io/badge/OSS--Fuzz-integrated-success)](https://oss-fuzz.com/testcases?project=inverter-desktop)
-[![Rust](https://img.shields.io/badge/rust-1.70%2B-orange.svg)](https://www.rust-lang.org/)
+[![Fuzzing: RC only](https://img.shields.io/badge/Fuzzing-RC%20only-blue)](FUZZING.md)
+[![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](https://www.rust-lang.org/)
 [![Tauri](https://img.shields.io/badge/Tauri-2.0%2B-blue.svg)](https://tauri.app/)
 
 Desktop and mobile application for monitoring Victron inverter systems via MQTT. Built with Tauri + TypeScript.
+
+[![Inverter Desktop v2.5.50-rc.3: the native Linux first-launch setup screen, before connecting a data source](docs/images/app-hero.png)](docs/images/desktop-setup.png)
+
+*Inverter Desktop v2.5.50-rc.3: the native Linux first-launch setup screen, before connecting a data source. Click for the original screenshot.*
+
+[Artwork source and regeneration](docs/images/README.md).
+
+[Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Governance](GOVERNANCE.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [OpenSSF evidence](docs/openssf-evidence.md)
+
+Docs index: [docs/README.md](docs/README.md).
+
+The OpenSSF image reports the live assessment. It does not promise a Silver badge or replace release acceptance on the intended device.
+
+Android and iOS contain the inverter core: telemetry, MQTT controls, Cerbo EV/water,
+charts, and core notifications. Home Assistant, cameras, and the plugin ecosystem
+are desktop-only. Implementation progress is tracked in [TODO.md](TODO.md), with
+the build boundary documented in
+[desktop features and mobile core](docs/desktop-features-and-mobile-core.md).
+
+Home Assistant and camera integrations are optional desktop packages. The core
+contains a generic plugin host and compact renderer; it does not contain their
+provider clients, feature settings, or camera event parsers. With no package
+installed, the dashboard retains core inverter, EV, and water controls and starts
+no HA or camera connection. Installed packages contribute to the familiar header,
+Home controls, appliance rows, and sidebar sections without adding duplicate
+entity panels.
+
+Declare only the packages you want in `desktop_plugins`, with an exact version,
+enabled state, and per-platform HTTPS URL plus SHA-256. After authentication,
+startup, configuration import/save, or explicit retry restores missing packages
+and applies those exact pins. Healthy matching installations are reused. Upgrades
+retain pins; a clean reinstall can restore declarations and public plugin settings
+from a portable backup. Credentials are excluded and must be entered again on a
+new installation. See the [configuration and restoration contract](docs/plugin-packages.md#declaring-plugins-in-application-configuration).
+
+The **Plugins** settings tab shows installed packages, compact connection health,
+restoration results, and [manifest-driven settings](docs/plugin-settings.md).
+Structured layout and camera mappings use ordinary fields and repeatable rows;
+entity choices come from a running worker. Secrets remain write-only. Saving
+settings restarts an enabled worker, disabling stops its work, and uninstalling
+removes its package while retaining settings unless deletion is selected. The
+same controls work for configured packages: enable/disable saves their desired
+state, and uninstall removes their declaration to stop automatic restoration. The
+camera toolbar enables or disables the installed camera group through native
+package authority, including configuration-managed packages. These operations do
+not reconnect core MQTT/IGW.
+
+Legacy HA/camera settings remain preserved for migration. Only an explicitly
+installed or declared matching built-in package can receive a native migration
+seed; merely opening old settings never installs a package. Established encrypted
+plugin settings remain authoritative. The migration retains labels, ordering,
+selected entities, appliance mappings, and private camera live destinations.
+Android and iOS preserve compatible configuration as dormant data and include no
+plugin host, package downloader, settings editor, or provider code.
+
+Available source packages are [Home Assistant](desktop-plugins/home-assistant/README.md),
+[Frigate](desktop-plugins/frigate/README.md),
+[Kerberos](desktop-plugins/kerberos/README.md), and
+[Ring](desktop-plugins/ring/README.md). Camera workers use independent MQTT
+connections, bounded notifications, and host-owned snapshots/clips. Optional proxy
+credentials and live-view destinations belong to the requesting plugin. HA owns
+its REST/WebSocket connection, selected controls, discovery, compact weather and
+appliance presentation. Core inverter buttons remain independent MQTT controls.
+
+Configured downloads use exact archive pins and need no publisher or app signing
+keys. The embedded publisher policy is empty, so manual signed-file selection is
+unavailable. Hosted desktop releases generate unsigned `.idplugin` assets,
+checksums, and platform configuration fragments; URLs become usable only after
+publication. Source implementation, local acceptance, exact-head hosted checks,
+and installed-device verification are tracked separately in [TODO.md](TODO.md).
+See the [worker protocol](docs/plugin-worker-protocol.md) for the generic host
+contract and its authority limits.
+
+The extraction build requires compatible package pins for the familiar feature
+views: Home Assistant **0.13 or later**, Frigate **0.3 or later** for the Cameras
+group, and Kerberos/Ring **0.1 or later**. Existing pins remain authoritative and
+are not automatically upgraded with the app. Publish and select the matching
+archive URL/checksum for each installed desktop target before recording upgrade
+acceptance; older workers do not gain compact presentation from an app update.
 
 | Surface                     | Recommended project                                                                                    |
 | --------------------------- | ------------------------------------------------------------------------------------------------------ |
@@ -19,7 +99,9 @@ Desktop and mobile application for monitoring Victron inverter systems via MQTT.
 
 ## Demo
 
-Live **Inverter Desktop** on macOS and iOS Simulator — real-time grid, solar, battery, EV, water, and home controls over MQTT.
+Earlier **Inverter Desktop** recordings on macOS and iOS Simulator show real-time
+grid, solar, battery, EV, water, and controls over MQTT. The iOS recording predates
+the core-only mobile feature boundary described above.
 
 **macOS**
 
@@ -51,7 +133,7 @@ Live **Inverter Desktop** on macOS and iOS Simulator — real-time grid, solar, 
 - Live power charts with ECharts
 - EV charging status
 - Water system monitoring (dbus-pump via Cerbo MQTT)
-- Home automation controls
+- Optional Home Assistant and camera packages on desktop
 - Native application for all major platforms
 
 ## Supported Platforms
@@ -72,6 +154,8 @@ Live **Inverter Desktop** on macOS and iOS Simulator — real-time grid, solar, 
 
 See the [release strategy](RELEASING.md) for validation, nightly, beta, RC and stable promotion rules, and the [operator runbook](docs/release-workflow.md) for local commands.
 <!-- ci-release-process:end -->
+
+[Build environment and RC/final drift checks](docs/RELEASE_ENVIRONMENT.md) explain exact tool versions, hosted runner limitations and recovery.
 
 ---
 
@@ -109,6 +193,11 @@ See the [release strategy](RELEASING.md) for validation, nightly, beta, RC and s
 3. Launch from Start Menu or Desktop shortcut
 
 ### Linux
+
+Run the app in your desktop user session with an active user D-Bus session and an
+unlocked Secret Service-compatible credential store. See
+[Linux credential storage](docs/desktop-hardening.md#linux-credential-storage)
+for setup requirements and recovery without deleting saved keys.
 
 **AppImage (recommended):**
 
@@ -310,7 +399,7 @@ adb install inverter-dashboard-android.apk
 
 ## Configuration
 
-To disconnect inverter telemetry, clear the MQTT host and disable IGW (or remove its required connection settings), then save. This stops both inverter transports, clears their displayed telemetry, and cancels pending reconnect attempts. Home Assistant camera MQTT remains independently controlled by its own settings. Reconfigure either inverter transport to reconnect.
+To disconnect inverter telemetry, clear the MQTT host and disable IGW (or remove its required connection settings), then save. This stops both inverter transports, clears their displayed telemetry, and cancels pending reconnect attempts. On desktop, installed camera workers remain controlled by their package settings and the Cameras group. Reconfigure either inverter transport to reconnect.
 
 Edit `src-tauri/capabilities/default.json` and `src/config.ts` for MQTT settings:
 
@@ -329,7 +418,6 @@ const config = {
 ### Subscribed (incoming data)
 
 - `inverter/state` - JSON with current system state
-- `inverter/console` - Console log messages
 - `N/<portal>/tank/+/Level` - Tank level % (dbus-pump on the Cerbo GX)
 - `N/<portal>/pump/+/State` - Pump/valve startstop state (dbus-pump)
 - `N/<portal>/ev/+/Soc` - EV vehicle battery % (dbus-ev on the Cerbo GX)
@@ -384,9 +472,30 @@ flowchart LR
     MQB -->|"N/&lt;portal&gt;/ev/22/Soc<br/>N/&lt;portal&gt;/ev/22/Ac/Power<br/>N/&lt;portal&gt;/evcharger/40/Ac/Power"| APP["inverter-desktop<br/>EV card (SOC %, kW)"]
 ```
 
+### Inverter controls and Home Assistant
+
+`inverter-control` owns the seven operating flags, publishes their values in
+`inverter/state.booleans` and supplies button metadata through
+`inverter/state.ui_config.header_toggles`. Desktop consumes that MQTT contract;
+Home Assistant is an optional parallel consumer that exposes MQTT switches.
+HA entities do not supply inverter flag state or execute these commands.
+
+Desktop displays the controls published by inverter-control; local control editors,
+overrides and the built-in fallback list have been removed. Home Assistant controls
+are configured in the installed HA plugin. See [control ownership](docs/mqtt-control-ownership.md)
+for source files, wire compatibility, HA switch configuration and validation.
+
+Section visibility is explicit in Configuration → Sections. New installations show
+Batteries, Solar Production and EV; Active Loads, Daily Stats, Home Buttons and
+Header Controls start hidden. Existing missing/null preferences are migrated to
+visible, preserving the previous layout, and explicit false values stay hidden.
+The obsolete Console display and its MQTT subscription have been removed. The
+Authentication editor is no longer in Sections; existing app locks and native
+session protections are preserved.
+
 ### Published (commands)
 
-- `inverter/cmd/toggle` - Toggle boolean entities (always used for the 7 inverter-control flags: `only_charging`, `no_feed`, `house_support`, `charge_battery`, `do_not_supply_charger`, `set_limit_to_ev_charger`, `minimize_charging`. Payload `{entity: "input_boolean.<key>"}`, QoS 1, retain=false. `ha_use_direct_api` does not apply to these flags.)
+- `inverter/cmd/toggle` - Set an inverter-control flag using a bare key and explicit state, e.g. `{"entity":"no_feed","state":"on"}` (QoS 1, retain=false). All seven flags use Cerbo MQTT regardless of HA settings. Saved `input_boolean.<key>` aliases remain supported. See [control ownership and compatibility](docs/mqtt-control-ownership.md).
 - `inverter/cmd/press` - Press button entities
 - `inverter/cmd/setpoint` - Set power setpoint
 - `inverter/cmd/dry_run` - Toggle dry run mode
@@ -418,8 +527,14 @@ flowchart LR
     "is_external": false
   },
   "booleans": {
-    "auto_mode": true,
-    "ev_boost": false
+    "only_charging": true,
+    "no_feed": false
+  },
+  "ui_config": {
+    "header_toggles": [
+      { "id": "only_charging", "label": "ONLY CHARGING", "entity": "only_charging" },
+      { "id": "no_feed", "label": "NO FEED", "entity": "no_feed" }
+    ]
   },
   "daily_stats": {
     "produced_today": 25.5,
@@ -433,30 +548,20 @@ flowchart LR
 
 ## Security
 
-This project includes comprehensive security measures:
+- **Vulnerability reporting:** [Security policy](SECURITY.md).
+- **Release candidate fuzzing:** three instrumented Rust targets exercise worker
+  frame validation, camera MQTT filters and settings, and exact live-camera URL
+  restrictions. The shared release workflow runs the campaigns only for public
+  release candidates; [the fuzzing guide](FUZZING.md) covers scope, budgets,
+  reproduction, and limitations. The badge above describes this policy; it is
+  not a test-result badge or a claim of Google OSS-Fuzz enrollment.
+- **Dependency auditing:** `cargo audit`, `cargo deny`, dependency review and
+  automated update pull requests.
+- **OpenSSF Best Practices:** [public evidence index](docs/openssf-evidence.md).
 
-- **Security Policy**: See [SECURITY.md](SECURITY.md) for vulnerability reporting
-- **Fuzzing**: Automated fuzz testing via [FUZZING.md](FUZZING.md)
-- **OSS-Fuzz Integration**: Continuous fuzzing with [OSS_FUZZ_GUIDE.md](OSS_FUZZ_GUIDE.md)
-- **OpenSSF Best Practices**: Badge effort documented in [OPENSSF_BADGE_GUIDE.md](OPENSSF_BADGE_GUIDE.md)
-- **Dependency Auditing**: Regular security scans with `cargo audit`
-- **Status Tracking**: Current security status in [SECURITY_STATUS.md](SECURITY_STATUS.md)
-
-### Security Features
-
-- ✅ **OSS-Fuzz Integration**: Continuous automated fuzzing
-- ✅ **3 Fuzz Targets**: JSON parsing, MQTT handling, command parsing
-- ✅ **OpenSSF Best Practices**: Working toward badge certification
-- ✅ **Regular Dependency Updates**: Automated vulnerability monitoring
-- ✅ **Secure MQTT**: Connection handling and input validation
-- ✅ **Security Policy**: Coordinated vulnerability disclosure
-
-### Monitoring
-
-- **OSS-Fuzz Dashboard**: https://oss-fuzz.com/testcases?project=inverter-desktop
-- **Coverage Analysis**: https://introspector.oss-fuzz.com/?project=inverter-desktop
-- **OpenSSF Best Practices**: https://www.bestpractices.dev/
-- **Automated Reports**: Weekly security monitoring via GitHub Actions
+A successful fuzz campaign is bounded evidence for its tested source and target
+set, not proof that every input or the full application is safe. Review the
+release workflow's RC fuzzing job and retained report for the actual result.
 
 ---
 
@@ -478,20 +583,28 @@ pnpm tauri build
 
 ### Building for Mobile
 
+Mobile builds exclude the desktop feature implementations. `pnpm build` selects
+the frontend from Tauri's compilation target; a standalone mobile frontend can be
+built and checked with `pnpm build:mobile` and `pnpm test:mobile`. Direct release
+Cargo builds for mobile require a mobile `dist/build-profile.json` receipt.
+
 **Android:**
 
 ```bash
-./build-android-local.sh        # Release build
-./build-android-local.sh --dev  # Debug build
+pnpm tauri android init
+pnpm tauri android build --ci
 ```
 
 **iOS:**
 
 ```bash
-./build-ios-local.sh            # Unsigned build (for AltStore)
-./build-ios-local.sh --sign     # Signed build (requires Apple Developer)
-./build-ios-simulator.sh        # Build & launch in iPhone Simulator (no signing)
+pnpm tauri ios init
+pnpm tauri ios dev             # Run with the configured Xcode target
+pnpm tauri ios build --ci      # Requires the target's signing configuration
 ```
+
+The hosted iOS workflow uses `scripts/ci-build-ios-library.sh` before its Xcode
+packaging steps; that helper builds the mobile frontend before invoking Cargo.
 
 ---
 
@@ -546,3 +659,19 @@ For issues specific to:
 ## Privacy
 
 Read the [privacy policy](docs/privacy-policy.md) for information about local settings, configured services and your choices. Privacy and support contact: [alvit.work@gmail.com](mailto:alvit.work@gmail.com).
+
+## Electricity tariffs
+
+The controller stores the shared electricity tariff. The daily strip reads that
+plan, and Configuration → Electricity tariff edits it after controller confirmation.
+Seasons, weekly rates and billing dates survive controller updates. A local plan
+can be selected explicitly for this device; it never silently replaces the shared
+plan. See [tariff editing and migration](docs/electricity-tariffs.md).
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for reports, development checks and pull requests,
+[SECURITY.md](SECURITY.md) for private vulnerability reporting and deployment trust boundaries,
+and the [OpenSSF evidence index](docs/openssf-evidence.md) for assessment references and remaining verification.
+
+The [browser compatibility checks](docs/browser-compatibility.md) exercise the desktop frontend and Tauri boundary across browser generations and operating systems.

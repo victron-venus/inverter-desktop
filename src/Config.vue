@@ -2,7 +2,10 @@
   <ErrorBoundary>
     <div class="app-shell h-screen flex flex-col select-none overflow-hidden">
       <!-- macOS style titlebar (simulated) -->
-      <div class="config-titlebar h-[36px] flex items-center justify-between px-3">
+      <div
+        class="config-titlebar flex items-center justify-between px-3 shrink-0"
+        :class="isMobileApp ? 'h-14' : 'h-[36px]'"
+      >
         <div class="flex items-center gap-2">
           <Settings :size="14" class="text-muted" />
           <span class="text-[12px] font-semibold tracking-tight text-main">Configuration</span>
@@ -31,6 +34,8 @@
           <button
             type="button"
             @click="handleClose"
+            aria-label="Close settings"
+            :class="{ '!h-11 !w-11': isMobileApp }"
             class="p-1 rounded-md hover:bg-consumption hover:text-white transition-colors text-muted hover:text-main"
           >
             <X :size="12" />
@@ -39,16 +44,22 @@
       </div>
 
       <!-- Main Layout -->
-      <div class="flex-1 flex overflow-hidden">
+      <div class="flex-1 flex overflow-hidden min-h-0" :class="{ 'flex-col': isMobileApp }">
         <!-- Sidebar -->
-        <div class="config-sidebar w-[160px] p-1.5 flex flex-col gap-0.5">
+        <div
+          class="config-sidebar p-1.5 flex gap-0.5 shrink-0"
+          :class="isMobileApp ? 'overflow-x-auto' : 'w-[160px] flex-col'"
+        >
           <button
             type="button"
             v-for="s in sections"
             :key="s.id"
             @click="activeTab = s.id"
             class="config-nav-item"
-            :class="activeTab === s.id ? 'config-nav-item-active' : ''"
+            :class="{
+              'config-nav-item-active': activeTab === s.id,
+              'shrink-0 whitespace-nowrap !min-h-11': isMobileApp,
+            }"
           >
             <component :is="s.icon" :size="14" />
             {{ s.label }}
@@ -56,7 +67,10 @@
         </div>
 
         <!-- Content Area -->
-        <div class="flex-1 overflow-y-auto p-5 bg-[#f7f7f8] dark:bg-[#121214]">
+        <div
+          class="flex-1 min-w-0 overflow-y-auto bg-[#f7f7f8] dark:bg-[#121214]"
+          :class="isMobileApp ? 'p-3' : 'p-5'"
+        >
           <div class="max-w-xl mx-auto flex flex-col gap-6">
             <!-- MQTT Section -->
             <div v-if="activeTab === 'mqtt'" class="flex flex-col gap-4">
@@ -106,6 +120,14 @@
                 </div>
               </div>
 
+              <label class="flex items-center gap-2 text-[12px]">
+                <input id="mqtt_tls" v-model="config.mqtt_tls" type="checkbox" />
+                TLS encrypted connection
+              </label>
+              <p class="text-[11px] text-muted">
+                TLS is required when using a username or password.
+              </p>
+
               <div class="flex flex-col gap-1">
                 <label for="portal_id" class="classic-label px-1">VRM Portal ID</label>
                 <input
@@ -141,13 +163,15 @@
               </div>
             </div>
 
-            <!-- Remote Gateway (Cloudflare Access + inverter-gateway) -->
+            <TariffConfiguration v-if="activeTab === 'tariff'" />
+
+            <!-- HTTPS inverter-gateway, with optional Cloudflare Access -->
             <div v-if="activeTab === 'gateway'" class="flex flex-col gap-4">
               <header class="border-b border-black/[0.06] dark:border-white/[0.07] pb-2">
                 <h2 class="classic-section-title">Remote Gateway</h2>
                 <p class="text-[10px] text-muted mt-1">
-                  Reach Cerbo via public HTTPS through Cloudflare Access and inverter-gateway. LAN
-                  MQTT settings stay for local use; enable this when you are away from home.
+                  Reach inverter-gateway over HTTPS on your network or through a public endpoint.
+                  Cloudflare Access credentials are needed only when Access protects that URL.
                 </p>
               </header>
 
@@ -173,13 +197,14 @@
                     autocomplete="off"
                   />
                   <p class="text-[10px] text-muted px-1 italic">
-                    Public hostname only (https). Trailing slash optional.
+                    Local or public HTTPS URL with a certificate trusted by your system. Trailing
+                    slash optional.
                   </p>
                 </div>
 
                 <div class="flex flex-col gap-1">
                   <label for="gateway_access_client_id" class="classic-label px-1"
-                    >Access Client ID</label
+                    >Cloudflare Access Client ID (optional)</label
                   >
                   <input
                     id="gateway_access_client_id"
@@ -193,7 +218,7 @@
 
                 <div class="flex flex-col gap-1">
                   <label for="gateway_access_client_secret" class="classic-label px-1"
-                    >Access Client Secret</label
+                    >Cloudflare Access Client Secret (optional)</label
                   >
                   <input
                     id="gateway_access_client_secret"
@@ -203,6 +228,9 @@
                     placeholder="Service token secret"
                     autocomplete="new-password"
                   />
+                  <p class="text-[10px] text-muted px-1 italic">
+                    Leave both Access fields blank for a direct HTTPS gateway, or supply both.
+                  </p>
                 </div>
 
                 <div class="flex flex-col gap-1">
@@ -218,8 +246,7 @@
                     autocomplete="new-password"
                   />
                   <p class="text-[10px] text-muted px-1 italic">
-                    Sent as Authorization: Bearer. Required for /v1/*; /health may work with Access
-                    alone.
+                    Enter the API token configured on your gateway.
                   </p>
                 </div>
 
@@ -238,348 +265,15 @@
               </div>
             </div>
 
-            <!-- Home Assistant Section -->
-            <div v-if="activeTab === 'ha'" class="flex flex-col gap-4">
-              <header class="border-b border-black/[0.06] dark:border-white/[0.07] pb-2">
-                <h2 class="classic-section-title">Home Assistant</h2>
-                <p class="text-[10px] text-muted mt-1">
-                  HA API is for home devices (garage, laundry, EV, covers). Inverter control flags
-                  always go to Cerbo MQTT, even when API is enabled.
-                </p>
-              </header>
-
-              <div class="flex flex-col gap-3 p-3 classic-inset !rounded-lg !p-3">
-                <div class="flex flex-col gap-1">
-                  <label for="ha_url" class="classic-label px-1">Server URL</label>
-                  <input
-                    id="ha_url"
-                    v-model="config.ha_url"
-                    type="text"
-                    class="classic-input w-full"
-                    placeholder="http://homeassistant.local"
-                  />
-                </div>
-                <div class="grid grid-cols-2 gap-3">
-                  <div class="flex flex-col gap-1">
-                    <label for="ha_port" class="classic-label px-1">API Port</label>
-                    <input
-                      id="ha_port"
-                      v-model.number="config.ha_port"
-                      type="number"
-                      class="classic-input w-full"
-                      placeholder="8123"
-                    />
-                  </div>
-                  <div class="flex flex-col gap-1">
-                    <span class="classic-label px-1">Status</span>
-                    <div
-                      class="h-8 flex items-center px-2 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] text-[10px] font-semibold"
-                    >
-                      <span :class="haDirectMonitoringEnabled ? 'text-green-500' : 'text-muted'">
-                        API: {{ haDirectMonitoringEnabled ? 'Enabled' : 'Disabled' }}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-                <div class="flex flex-col gap-1">
-                  <label for="ha_token" class="classic-label px-1">Access Token</label>
-                  <input
-                    id="ha_token"
-                    v-model="config.ha_longlived_token"
-                    type="password"
-                    class="classic-input w-full"
-                    placeholder="Token"
-                  />
-                </div>
-                <div class="flex gap-2 mt-1">
-                  <UiButton class="flex-1" :loading="testingHa" @click="testHaConnection">
-                    {{ testingHa ? 'Testing...' : 'Test Connection' }}
-                  </UiButton>
-                  <UiButton
-                    class="flex-1"
-                    :disabled="discoveryLoading || !haDirectMonitoringEnabled"
-                    :loading="discoveryLoading"
-                    @click="handleFetchHaEntities"
-                  >
-                    Fetch Entities
-                  </UiButton>
-                </div>
-
-                <div
-                  v-if="haTestResult"
-                  :class="haTestSuccess ? 'text-green-500' : 'text-red-500'"
-                  class="text-[10px] font-bold text-center mt-1"
-                >
-                  {{ haTestResult }}
-                </div>
-              </div>
-
-              <div class="flex flex-col gap-3 mt-2">
-                <h3 class="classic-subsection-title">{{ $t('config.cameraEventsTitle') }}</h3>
-                <p class="text-[10px] text-muted px-1">
-                  {{ $t('config.cameraEventsHelp') }}
-                </p>
-                <div class="grid grid-cols-2 gap-3">
-                  <div class="flex flex-col gap-1">
-                    <label for="mqtt_ha_host" class="classic-label px-1">{{
-                      $t('config.haMqttHost')
-                    }}</label>
-                    <input
-                      id="mqtt_ha_host"
-                      v-model="config.mqtt_ha_host"
-                      type="text"
-                      class="classic-input w-full"
-                      :placeholder="$t('config.haMqttHostPlaceholder')"
-                    />
-                  </div>
-                  <div class="flex flex-col gap-1">
-                    <label for="mqtt_ha_port" class="classic-label px-1">{{
-                      $t('config.haMqttPort')
-                    }}</label>
-                    <input
-                      id="mqtt_ha_port"
-                      v-model.number="config.mqtt_ha_port"
-                      type="number"
-                      class="classic-input w-full"
-                      placeholder="1883"
-                    />
-                  </div>
-                </div>
-                <div class="grid grid-cols-2 gap-3">
-                  <div class="flex flex-col gap-1">
-                    <label for="mqtt_ha_login" class="classic-label px-1">{{
-                      $t('config.haMqttUsername')
-                    }}</label>
-                    <input
-                      id="mqtt_ha_login"
-                      v-model="config.mqtt_ha_login"
-                      type="text"
-                      class="classic-input w-full"
-                      :placeholder="$t('config.optional')"
-                    />
-                  </div>
-                  <div class="flex flex-col gap-1">
-                    <label for="mqtt_ha_password" class="classic-label px-1">{{
-                      $t('config.haMqttPassword')
-                    }}</label>
-                    <input
-                      id="mqtt_ha_password"
-                      v-model="config.mqtt_ha_password"
-                      type="password"
-                      class="classic-input w-full"
-                      :placeholder="$t('config.optional')"
-                    />
-                  </div>
-                </div>
-                <div class="flex flex-col gap-1">
-                  <span class="classic-label px-1">{{ $t('config.cameraMonitoring') }}</span>
-                  <label
-                    class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
-                  >
-                    <input
-                      type="checkbox"
-                      v-model="config.camera_enabled"
-                      class="rounded border-slate-300 text-accent focus:ring-accent"
-                    />
-                    <span class="text-[11px] font-bold text-main">{{
-                      $t('config.cameraEnabled')
-                    }}</span>
-                  </label>
-                </div>
-                <div class="flex flex-col gap-1">
-                  <label for="camera_topic" class="classic-label px-1">{{
-                    $t('config.cameraTopic')
-                  }}</label>
-                  <input
-                    id="camera_topic"
-                    v-model="config.camera_topic"
-                    type="text"
-                    :disabled="!config.camera_enabled"
-                    class="classic-input w-full disabled:opacity-50"
-                    :placeholder="$t('config.cameraTopicPlaceholder')"
-                  />
-                  <p class="text-[10px] text-muted px-1 italic">
-                    {{ $t('config.cameraTopicHelp') }}
-                  </p>
-                </div>
-                <div v-if="config.camera_enabled" class="flex flex-col gap-1">
-                  <label for="frigate_base_url" class="classic-label px-1">{{
-                    $t('config.frigateBaseUrl')
-                  }}</label>
-                  <input
-                    id="frigate_base_url"
-                    v-model="config.frigate_base_url"
-                    type="text"
-                    class="classic-input w-full"
-                    :placeholder="$t('config.frigateBaseUrlPlaceholder')"
-                  />
-                  <p class="text-[10px] text-muted px-1 italic">
-                    {{ $t('config.frigateBaseUrlHelp') }}
-                  </p>
-                </div>
-                <div v-if="config.camera_enabled" class="flex flex-col gap-1">
-                  <label for="ring_snapshot_url_template" class="classic-label px-1">{{
-                    $t('config.ringSnapshotUrlTemplate')
-                  }}</label>
-                  <input
-                    id="ring_snapshot_url_template"
-                    v-model="config.ring_snapshot_url_template"
-                    type="text"
-                    class="classic-input w-full"
-                    :placeholder="$t('config.ringSnapshotUrlTemplatePlaceholder')"
-                  />
-                  <p class="text-[10px] text-muted px-1 italic">
-                    {{ $t('config.ringSnapshotUrlTemplateHelp') }}
-                  </p>
-                </div>
-                <label
-                  class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
-                >
-                  <input
-                    type="checkbox"
-                    v-model="config.show_advanced_settings"
-                    class="rounded border-slate-300 text-accent focus:ring-accent"
-                  />
-                  <span class="text-[11px] font-bold text-main">{{
-                    $t('config.advancedSettings')
-                  }}</span>
-                </label>
-              </div>
-
-              <!-- Appliance Entities -->
-              <div
-                v-if="config.show_advanced_settings"
-                class="flex flex-col gap-3 p-3 classic-inset !rounded-lg !p-3"
-              >
-                <h3 class="classic-subsection-title">Appliance Entities</h3>
-                <div class="flex flex-col gap-1">
-                  <label for="ha_dryer_entity" class="classic-label px-1">Dryer Entity</label>
-                  <input
-                    id="ha_dryer_entity"
-                    v-model="config.ha_dryer_entity"
-                    type="text"
-                    class="classic-input w-full"
-                    placeholder="sensor.dryer_remaining_time"
-                  />
-                  <p class="text-[10px] text-muted px-1 italic">
-                    Remaining time sensor (e.g. 10:02). Section shows while the dryer is running.
-                  </p>
-                </div>
-                <div class="flex flex-col gap-1">
-                  <label for="ha_dryer_start_entity" class="classic-label px-1"
-                    >Dryer Start Entity</label
-                  >
-                  <input
-                    id="ha_dryer_start_entity"
-                    v-model="config.ha_dryer_start_entity"
-                    type="text"
-                    class="classic-input w-full"
-                    placeholder="button.dryer_remote_start"
-                  />
-                  <p class="text-[10px] text-muted px-1 italic">
-                    Optional START button shown in the Dryer section.
-                  </p>
-                </div>
-                <div class="flex flex-col gap-1">
-                  <label for="ha_dryer_pause_entity" class="classic-label px-1"
-                    >Dryer Pause Entity</label
-                  >
-                  <input
-                    id="ha_dryer_pause_entity"
-                    v-model="config.ha_dryer_pause_entity"
-                    type="text"
-                    class="classic-input w-full"
-                    placeholder="button.dryer_pause"
-                  />
-                  <p class="text-[10px] text-muted px-1 italic">
-                    Optional PAUSE button shown in the Dryer section.
-                  </p>
-                </div>
-                <div class="flex flex-col gap-1">
-                  <label for="ha_washer_entity" class="classic-label px-1">Washer Entity</label>
-                  <input
-                    id="ha_washer_entity"
-                    v-model="config.ha_washer_entity"
-                    type="text"
-                    class="classic-input w-full"
-                    placeholder="sensor.washer_remaining_time"
-                  />
-                  <p class="text-[10px] text-muted px-1 italic">
-                    Remaining time sensor. Section shows while the washer is running.
-                  </p>
-                </div>
-                <div class="flex flex-col gap-1">
-                  <label for="ha_washer_start_entity" class="classic-label px-1"
-                    >Washer Start Entity</label
-                  >
-                  <input
-                    id="ha_washer_start_entity"
-                    v-model="config.ha_washer_start_entity"
-                    type="text"
-                    class="classic-input w-full"
-                    placeholder="button.washer_remote_start"
-                  />
-                  <p class="text-[10px] text-muted px-1 italic">
-                    Optional START button shown in the Washer section.
-                  </p>
-                </div>
-                <div class="flex flex-col gap-1">
-                  <label for="ha_washer_pause_entity" class="classic-label px-1"
-                    >Washer Pause Entity</label
-                  >
-                  <input
-                    id="ha_washer_pause_entity"
-                    v-model="config.ha_washer_pause_entity"
-                    type="text"
-                    class="classic-input w-full"
-                    placeholder="button.washer_pause"
-                  />
-                  <p class="text-[10px] text-muted px-1 italic">
-                    Optional PAUSE button shown in the Washer section.
-                  </p>
-                </div>
-                <div class="flex flex-col gap-1">
-                  <label for="ha_dishwasher_running_entity" class="classic-label px-1"
-                    >Dishwasher Running Entity</label
-                  >
-                  <input
-                    id="ha_dishwasher_running_entity"
-                    v-model="config.ha_dishwasher_running_entity"
-                    type="text"
-                    class="classic-input w-full"
-                    placeholder="binary_sensor.dishwasher_running"
-                  />
-                  <p class="text-[10px] text-muted px-1 italic">
-                    Binary sensor that turns on while the dishwasher runs.
-                  </p>
-                </div>
-                <div class="flex flex-col gap-1">
-                  <label for="ha_dishwasher_duration_entity" class="classic-label px-1"
-                    >Dishwasher Duration Entity</label
-                  >
-                  <input
-                    id="ha_dishwasher_duration_entity"
-                    v-model="config.ha_dishwasher_duration_entity"
-                    type="text"
-                    class="classic-input w-full"
-                    placeholder="sensor.dishwasher_duration"
-                  />
-                  <p class="text-[10px] text-muted px-1 italic">
-                    Runtime since midnight (e.g. 00:32:24), shown next to the section.
-                  </p>
-                </div>
-              </div>
-
+            <FeaturePluginManager v-if="showPluginManager" />
+            <div v-if="activeTab === 'devices'" class="flex flex-col gap-4">
               <!-- Cerbo Water & EV (MQTT instance discovery) -->
-              <div
-                v-if="config.show_advanced_settings"
-                class="flex flex-col gap-3 p-3 classic-inset !rounded-lg !p-3"
-              >
+              <div class="flex flex-col gap-3 p-3 classic-inset !rounded-lg !p-3">
                 <h3 class="classic-subsection-title">Cerbo Water &amp; EV</h3>
                 <p class="text-[10px] text-muted px-1">
                   Instances are auto-discovered from the Cerbo GX MQTT portal (dbus-pump / dbus-ev /
                   dbus-evcharger) after connect. Select which instance feeds the dashboard; values
-                  still come from Cerbo, not Home Assistant entity IDs.
+                  come directly from Cerbo MQTT.
                 </p>
 
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -834,36 +528,7 @@
                   />
                   <span class="text-[11px] font-bold text-main">EV</span>
                 </label>
-                <label
-                  class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
-                >
-                  <input
-                    type="checkbox"
-                    v-model="config.show_washer"
-                    class="rounded border-slate-300 text-accent focus:ring-accent"
-                  />
-                  <span class="text-[11px] font-bold text-main">Washer</span>
-                </label>
-                <label
-                  class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
-                >
-                  <input
-                    type="checkbox"
-                    v-model="config.show_dryer"
-                    class="rounded border-slate-300 text-accent focus:ring-accent"
-                  />
-                  <span class="text-[11px] font-bold text-main">Dryer</span>
-                </label>
-                <label
-                  class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
-                >
-                  <input
-                    type="checkbox"
-                    v-model="config.show_dishwasher"
-                    class="rounded border-slate-300 text-accent focus:ring-accent"
-                  />
-                  <span class="text-[11px] font-bold text-main">Dishwasher</span>
-                </label>
+
                 <label
                   class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
                 >
@@ -875,6 +540,7 @@
                   <span class="text-[11px] font-bold text-main">Home Buttons</span>
                 </label>
                 <label
+                  v-if="!isMobileApp"
                   class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
                 >
                   <input
@@ -885,78 +551,6 @@
                   <span class="text-[11px] font-bold text-main">{{
                     $t('config.headerToggles')
                   }}</span>
-                </label>
-                <label
-                  class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
-                >
-                  <input
-                    type="checkbox"
-                    v-model="config.show_ha_sensors"
-                    class="rounded border-slate-300 text-accent focus:ring-accent"
-                  />
-                  <span class="text-[11px] font-bold text-main">{{ $t('config.sensors') }}</span>
-                </label>
-                <label
-                  class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
-                >
-                  <input
-                    type="checkbox"
-                    v-model="config.show_ha_numbers"
-                    class="rounded border-slate-300 text-accent focus:ring-accent"
-                  />
-                  <span class="text-[11px] font-bold text-main">{{ $t('config.numbers') }}</span>
-                </label>
-                <label
-                  class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
-                >
-                  <input
-                    type="checkbox"
-                    v-model="config.show_ha_covers"
-                    class="rounded border-slate-300 text-accent focus:ring-accent"
-                  />
-                  <span class="text-[11px] font-bold text-main">{{ $t('config.covers') }}</span>
-                </label>
-                <label
-                  class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
-                >
-                  <input
-                    type="checkbox"
-                    v-model="config.show_ha_media"
-                    class="rounded border-slate-300 text-accent focus:ring-accent"
-                  />
-                  <span class="text-[11px] font-bold text-main">{{
-                    $t('config.mediaPlayers')
-                  }}</span>
-                </label>
-                <label
-                  class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
-                >
-                  <input
-                    type="checkbox"
-                    v-model="config.show_ha_scenes"
-                    class="rounded border-slate-300 text-accent focus:ring-accent"
-                  />
-                  <span class="text-[11px] font-bold text-main">{{ $t('config.scenes') }}</span>
-                </label>
-                <label
-                  class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
-                >
-                  <input
-                    type="checkbox"
-                    v-model="config.show_ha_weather"
-                    class="rounded border-slate-300 text-accent focus:ring-accent"
-                  />
-                  <span class="text-[11px] font-bold text-main">{{ $t('config.weather') }}</span>
-                </label>
-                <label
-                  class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
-                >
-                  <input
-                    type="checkbox"
-                    v-model="config.show_console"
-                    class="rounded border-slate-300 text-accent focus:ring-accent"
-                  />
-                  <span class="text-[11px] font-bold text-main">Console</span>
                 </label>
 
                 <!-- App Settings -->
@@ -973,63 +567,6 @@
                     />
                     <span class="text-[11px] font-bold text-main"> Launch at system startup </span>
                   </label>
-                </div>
-
-                <!-- Authentication -->
-                <div class="flex flex-col gap-2 p-3 classic-inset !rounded-lg !p-3">
-                  <h3 class="classic-subsection-title">Authentication</h3>
-                  <label
-                    class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
-                  >
-                    <input
-                      type="checkbox"
-                      :checked="config.auth_enabled"
-                      @change="config.auth_enabled = ($event.target as HTMLInputElement).checked"
-                      class="rounded border-slate-300 text-accent focus:ring-accent"
-                    />
-                    <span class="text-[11px] font-bold text-main"> Enable authentication </span>
-                  </label>
-                  <div v-if="config.auth_enabled" class="flex flex-col gap-2 mt-1">
-                    <div class="flex flex-col gap-1">
-                      <label for="auth_username" class="text-[10px] font-medium text-slate-500"
-                        >Username</label
-                      >
-                      <input
-                        id="auth_username"
-                        type="text"
-                        v-model="config.auth_username"
-                        placeholder="Enter username"
-                        class="rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#1a1a1a] px-2 py-1 text-[11px] text-main"
-                      />
-                    </div>
-                    <div class="flex flex-col gap-1">
-                      <label for="auth_password" class="text-[10px] font-medium text-slate-500"
-                        >Password</label
-                      >
-                      <input
-                        id="auth_password"
-                        type="password"
-                        v-model="config.auth_password"
-                        placeholder="Enter password"
-                        class="rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#1a1a1a] px-2 py-1 text-[11px] text-main"
-                      />
-                    </div>
-                    <label
-                      class="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#1c1c1e] cursor-pointer group hover:border-accent/40 transition-colors"
-                    >
-                      <input
-                        type="checkbox"
-                        :checked="config.auth_biometric"
-                        @change="
-                          config.auth_biometric = ($event.target as HTMLInputElement).checked
-                        "
-                        class="rounded border-slate-300 text-accent focus:ring-accent"
-                      />
-                      <span class="text-[11px] font-bold text-main">
-                        Allow biometric authentication (Touch ID / Windows Hello)
-                      </span>
-                    </label>
-                  </div>
                 </div>
               </div>
             </div>
@@ -1054,173 +591,11 @@
                 </UiButton>
               </div>
             </div>
-
-            <!-- Entities Section -->
-            <div v-if="activeTab === 'entities'" class="flex flex-col gap-6">
-              <header class="border-b border-black/[0.06] dark:border-white/[0.07] pb-2">
-                <h2 class="classic-section-title">UI Controls</h2>
-              </header>
-
-              <HaEntitiesEditor
-                :haEntitiesList="haEntitiesList"
-                :discoveredEntities="discoveredEntities"
-                :entityRules="entityRules"
-                @add="addHaEntity"
-                @remove="removeHaEntity"
-                @move-up="moveEntityUp"
-                @move-down="moveEntityDown"
-                @focus-entity="
-                  ensureEntitiesFetched(
-                    config.ha_url || '',
-                    config.ha_port,
-                    config.ha_longlived_token || ''
-                  )
-                "
-              />
-
-              <div class="h-px bg-slate-100 dark:bg-slate-800"></div>
-
-              <HeaderTogglesEditor
-                :headerTogglesList="headerTogglesList"
-                :discoveredEntities="discoveredEntities"
-                :entityRules="entityRules"
-                @add="addHeaderToggle"
-                @remove="removeHeaderToggle"
-                @move-up="moveToggleUp"
-                @move-down="moveToggleDown"
-                @focus-entity="
-                  ensureEntitiesFetched(
-                    config.ha_url || '',
-                    config.ha_port,
-                    config.ha_longlived_token || ''
-                  )
-                "
-              />
-            </div>
           </div>
         </div>
       </div>
 
-      <!-- Discovery Dialog (Custom) -->
-      <div
-        v-if="discoveryDialog"
-        class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/30 backdrop-blur-[2px]"
-      >
-        <div
-          class="classic-card w-full max-w-sm max-h-[80vh] flex flex-col overflow-hidden dark:bg-[#121212] shadow-2xl animate-in fade-in duration-150"
-        >
-          <header
-            class="p-3 border-b border-black/[0.06] dark:border-white/[0.07] flex items-center justify-between bg-[#f6f6f8] dark:bg-[#121214]"
-          >
-            <h3 class="classic-subsection-title text-xs">Discover Entities</h3>
-            <button
-              type="button"
-              @click="discoveryDialog = false"
-              class="text-slate-900 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-200"
-            >
-              <X :size="16" />
-            </button>
-          </header>
-          <div class="flex-1 overflow-y-auto p-2 flex flex-col gap-1">
-            <div
-              v-if="discoveryLoading"
-              class="flex flex-col items-center justify-center py-10 gap-2"
-            >
-              <Loader2 class="animate-spin text-accent" :size="20" />
-              <span class="classic-label text-slate-900 dark:text-slate-300">Fetching...</span>
-            </div>
-            <template v-else>
-              <div class="p-1 sticky top-0 bg-[#121212] dark:bg-[#121212]">
-                <label for="discovery_search" class="sr-only">Search entities</label>
-                <input
-                  id="discovery_search"
-                  v-model="discoverySearch"
-                  type="text"
-                  placeholder="Search entities..."
-                  class="classic-input w-full"
-                />
-              </div>
-              <div
-                v-if="filteredDiscoveredEntities.length === 0"
-                class="classic-label text-center py-8"
-              >
-                No matches
-              </div>
-              <button
-                type="button"
-                v-for="e in filteredDiscoveredEntities"
-                :key="e.entity_id"
-                @click="toggleSelection(e.entity_id)"
-                class="w-full text-left p-2 rounded border border-transparent cursor-pointer transition-all flex items-center justify-between group"
-                :class="
-                  selectedDiscovery.includes(e.entity_id)
-                    ? 'bg-accent/10 border-accent/20'
-                    : 'hover:bg-slate-50 dark:hover:bg-slate-800'
-                "
-              >
-                <span class="block">
-                  <span
-                    class="block text-[11px] font-bold group-hover:text-accent transition-colors"
-                    :class="{
-                      'text-accent': selectedDiscovery.includes(e.entity_id),
-                      'dark:text-slate-300': !selectedDiscovery.includes(e.entity_id),
-                    }"
-                  >
-                    {{ e.friendly_name }}
-                  </span>
-                  <span class="block text-[9px] text-muted font-mono">
-                    {{ e.entity_id }}
-                  </span>
-                </span>
-                <span v-if="selectedDiscovery.includes(e.entity_id)" class="block text-accent">
-                  <Check :size="12" />
-                </span>
-              </button>
-            </template>
-          </div>
-          <footer
-            class="p-3 border-t border-black/[0.06] dark:border-white/[0.07] flex flex-col gap-2 bg-[#f6f6f8] dark:bg-[#121214]"
-          >
-            <div class="flex gap-1 p-0.5 bg-slate-200/50 dark:bg-slate-800 rounded">
-              <button
-                type="button"
-                @click="discoveryTargetGroup = 'home'"
-                class="flex-1 py-1 rounded-md text-[10px] font-semibold transition-all tracking-tight"
-                :class="
-                  discoveryTargetGroup === 'home'
-                    ? 'bg-white dark:bg-slate-700 shadow-sm dark:text-white'
-                    : 'text-slate-500 opacity-50 dark:text-slate-400'
-                "
-              >
-                Home Buttons
-              </button>
-              <button
-                type="button"
-                @click="discoveryTargetGroup = 'toggle'"
-                class="flex-1 py-1 rounded-md text-[10px] font-semibold transition-all tracking-tight"
-                :class="
-                  discoveryTargetGroup === 'toggle'
-                    ? 'bg-white dark:bg-slate-700 shadow-sm dark:text-white'
-                    : 'text-slate-500 opacity-50 dark:text-slate-400'
-                "
-              >
-                Header Toggles
-              </button>
-            </div>
-            <div class="flex gap-2">
-              <UiButton class="flex-1" @click="discoveryDialog = false"> Cancel </UiButton>
-              <UiButton
-                variant="primary"
-                class="flex-1"
-                :disabled="!selectedDiscovery.length"
-                @click="addDiscoveredEntities"
-              >
-                Add ({{ selectedDiscovery.length }})
-              </UiButton>
-            </div>
-          </footer>
-        </div>
-      </div>
+      <div class="px-3 py-2 shrink-0"><PrivacyLink /></div>
 
       <!-- Toast Notification -->
       <div
@@ -1246,6 +621,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import ErrorBoundary from './components/ErrorBoundary.vue'
 import UiButton from './components/UiButton.vue'
+import PrivacyLink from './components/PrivacyLink.vue'
 import type { InverterState } from './composables/useInverterState'
 import { logger } from './logger'
 
@@ -1253,13 +629,9 @@ const { t: $t } = useI18n()
 
 import {
   Archive,
-  Check,
   Cloud,
   Download,
   Eye,
-  Home,
-  Layout,
-  Loader2,
   RotateCcw,
   Save,
   Settings,
@@ -1267,10 +639,17 @@ import {
   Wifi,
   X,
 } from '@lucide/vue'
-import HaEntitiesEditor from './components/HaEntitiesEditor.vue'
-import HeaderTogglesEditor from './components/HeaderTogglesEditor.vue'
+import {
+  FeaturePluginManager,
+  featurePluginManagerTabId,
+  featureConfigSections,
+  prepareFeatureConfig,
+  subscribeFeatureConfig,
+  isMobileApp,
+} from '@features'
 import { useConfigForm } from './composables/useConfigForm'
-import { useHAEntityManager } from './composables/useHAEntityManager'
+import TariffConfiguration from './components/TariffConfiguration.vue'
+import { gatewayConfigError } from './connectionPolicy'
 
 const {
   config,
@@ -1283,31 +662,8 @@ const {
   resetToDefaults,
   clearMessage,
 } = useConfigForm()
-const {
-  haEntitiesList,
-  headerTogglesList,
-  discoveryDialog,
-  discoveredEntities,
-  selectedDiscovery,
-  discoveryLoading,
-  discoveryTargetGroup,
-  discoverySearch,
-  filteredDiscoveredEntities,
-  loadFromConfig,
-  fetchHaEntities,
-  addDiscoveredEntities,
-  addHaEntity,
-  removeHaEntity,
-  moveEntityUp,
-  moveEntityDown,
-  addHeaderToggle,
-  removeHeaderToggle,
-  moveToggleUp,
-  moveToggleDown,
-  ensureEntitiesFetched,
-} = useHAEntityManager()
-
 const activeTab = ref('mqtt')
+const showPluginManager = computed(() => activeTab.value === featurePluginManagerTabId)
 
 type DiscoveredInst = {
   instance: number
@@ -1350,49 +706,53 @@ function ingestDiscovered(list: DiscoveredInst[] | null | undefined) {
 }
 
 let unlistenMqttState: UnlistenFn | null = null
+let unlistenFeatures: (() => void) | null = null
+let featureSubscription: Promise<void> | null = null
+let disposed = false
 
-const sections = [
+function ensureFeatureSubscription(): Promise<void> {
+  if (disposed || unlistenFeatures) return Promise.resolve()
+  // Restoring updates this same reactive config object. Keep one subscription,
+  // including when a restore overlaps startup's pending registration.
+  featureSubscription ??= (async () => {
+    try {
+      const stop = await subscribeFeatureConfig(config, () => !disposed)
+      if (disposed) stop()
+      else unlistenFeatures = stop
+    } catch {
+      if (!disposed) logger.warn('Optional settings updates are unavailable')
+    } finally {
+      featureSubscription = null
+    }
+  })()
+  return featureSubscription
+}
+
+const sections = computed(() => [
   { id: 'mqtt', label: 'MQTT Broker', icon: Wifi },
   { id: 'gateway', label: 'Remote Gateway', icon: Cloud },
-  { id: 'ha', label: 'Home Assistant', icon: Home },
-  { id: 'entities', label: 'UI Controls', icon: Layout },
+  { id: 'devices', label: 'Cerbo Devices', icon: Settings },
+  ...featureConfigSections.map((section) => ({
+    ...section,
+    label: section.labelKey ? $t(section.labelKey) : section.label,
+  })),
   { id: 'sections', label: 'Sections', icon: Eye },
+  { id: 'tariff', label: 'Electricity tariff', icon: Settings },
   { id: 'backup', label: 'Backup', icon: Archive },
-]
+])
 
-const testingHa = ref(false)
-const haTestResult = ref('')
-const haTestSuccess = ref(false)
 const testingGateway = ref(false)
 const gatewayTestResult = ref('')
 const gatewayTestSuccess = ref(false)
 const backupBusy = ref(false)
 
-const haDirectMonitoringEnabled = computed(() => {
-  return !!(
-    config.ha_url &&
-    config.ha_longlived_token &&
-    config.ha_url.trim() &&
-    config.ha_longlived_token.trim()
-  )
-})
-
-watch(
-  [() => config.ha_longlived_token, () => config.ha_url],
-  ([token, url]) => {
-    config.ha_use_direct_api = !!(token && url && token.trim() && url.trim())
-  },
-  { immediate: true }
-)
-
-const entityRules = [(v: string) => !!v || 'Required']
-
 async function testGatewayConnection() {
   const url = (config.gateway_url || '').trim()
   const clientId = (config.gateway_access_client_id || '').trim()
   const clientSecret = (config.gateway_access_client_secret || '').trim()
-  if (!url || !clientId || !clientSecret) {
-    gatewayTestResult.value = 'URL, Access Client ID and Secret required'
+  const validationError = gatewayConfigError(config)
+  if (validationError) {
+    gatewayTestResult.value = validationError
     gatewayTestSuccess.value = false
     return
   }
@@ -1424,54 +784,27 @@ async function testGatewayConnection() {
   }
 }
 
-async function testHaConnection() {
-  if (!config.ha_url || !config.ha_longlived_token) {
-    message.value = 'URL and Token required'
-    messageType.value = 'error'
-    setTimeout(clearMessage, 3000)
-    return
-  }
-  testingHa.value = true
-  haTestResult.value = ''
-  try {
-    await invoke('test_ha_connection', {
-      url: config.ha_url,
-      port: config.ha_port || 8123,
-      token: config.ha_longlived_token,
-    })
-    haTestResult.value = 'Connection successful'
-    haTestSuccess.value = true
-  } catch (e) {
-    haTestResult.value = `Failed: ${e?.toString() || e}`
-    haTestSuccess.value = false
-  } finally {
-    testingHa.value = false
-  }
-}
-
-async function handleFetchHaEntities() {
-  if (!config.ha_url || !config.ha_longlived_token) {
-    message.value = 'Please enter HA URL and Token first'
-    messageType.value = 'error'
-    setTimeout(clearMessage, 3000)
-    return
-  }
-  try {
-    await fetchHaEntities(config.ha_url, config.ha_port, config.ha_longlived_token)
-  } catch (e) {
-    message.value = `Discovery failed: ${e?.toString() || e}`
-    messageType.value = 'error'
-    setTimeout(clearMessage, 3000)
-  }
-}
-
 async function handleSave() {
-  if (!(await saveConfig(haEntitiesList.value, headerTogglesList.value))) return
+  const gatewayError = config.gateway_enabled ? gatewayConfigError(config) : null
+  if (gatewayError) {
+    message.value = gatewayError
+    messageType.value = 'error'
+    return
+  }
+  if (!config.gateway_enabled && !config.mqtt_tls && (config.mqtt_login || config.mqtt_password)) {
+    message.value = 'Enable TLS before using an MQTT username or password'
+    messageType.value = 'error'
+    return
+  }
+  prepareFeatureConfig(config)
+  if (!(await saveConfig())) return
   // Apply auto-start setting
-  try {
-    await invoke('set_auto_start', { enable: config.auto_start ?? false })
-  } catch (e) {
-    logger.warn('Failed to set auto-start:', e)
+  if (!isMobileApp) {
+    try {
+      await invoke('set_auto_start', { enable: config.auto_start ?? false })
+    } catch (e) {
+      logger.warn('Failed to set auto-start:', e)
+    }
   }
   await emit('config-saved', { color_scheme: config.color_scheme })
   message.value = 'Settings saved successfully'
@@ -1498,11 +831,15 @@ async function handleBackup() {
 async function handleRestore() {
   if (backupBusy.value) return
   backupBusy.value = true
+  let reportResult = false
   try {
     const done = await invoke<boolean>('restore_config')
+    if (disposed) return
     if (done) {
       const cfg = await loadConfig()
-      loadFromConfig(cfg)
+      if (!cfg || disposed) return
+      await ensureFeatureSubscription()
+      if (disposed) return
       applyTheme(cfg.color_scheme)
       await emit('config-saved', { color_scheme: cfg.color_scheme })
       message.value = 'Configuration loaded'
@@ -1511,16 +848,29 @@ async function handleRestore() {
       message.value = 'Load cancelled'
       messageType.value = 'info'
     }
+    reportResult = true
   } catch (e) {
+    if (disposed) return
     message.value = `Restore failed: ${e?.toString() || e}`
     messageType.value = 'error'
+    reportResult = true
   } finally {
     backupBusy.value = false
-    setTimeout(clearMessage, 3000)
+    if (!disposed && reportResult) setTimeout(clearMessage, 3000)
   }
 }
 
 async function handleClose() {
+  if (isMobileApp) {
+    try {
+      await invoke('close_config_window')
+    } catch (error) {
+      logger.error('Could not close settings:', error)
+      message.value = 'Could not return to the dashboard. Try again.'
+      messageType.value = 'error'
+    }
+    return
+  }
   try {
     const win = getCurrentWindow()
     await win.close()
@@ -1537,15 +887,7 @@ async function handleClose() {
 function handleReset() {
   if (confirm('Reset all settings to defaults?')) {
     resetToDefaults()
-    haEntitiesList.value = []
-    headerTogglesList.value = []
   }
-}
-
-const toggleSelection = (id: string) => {
-  const index = selectedDiscovery.value.indexOf(id)
-  if (index > -1) selectedDiscovery.value.splice(index, 1)
-  else selectedDiscovery.value.push(id)
 }
 
 const applyTheme = (scheme: string | null | undefined) => {
@@ -1585,24 +927,34 @@ onMounted(async () => {
   try {
     globalThis.addEventListener('keydown', handleKeyDown)
     const cfg = await loadConfig()
-    loadFromConfig(cfg)
-    // Re-apply after loading to be absolutely sure
-    applyTheme(cfg.color_scheme)
+    if (disposed) return
+    await ensureFeatureSubscription()
+    if (disposed) return
+    // A restore can supersede the startup read. Still initialize discovery,
+    // without applying theme or data from that cancelled read.
+    if (cfg) applyTheme(cfg.color_scheme)
     try {
       const st = await invoke<InverterState>('get_state')
+      if (disposed) return
       ingestDiscovered(st.discovered_water_ev ?? undefined)
     } catch (e) {
       logger.warn('get_state for water/EV discovery failed:', e)
     }
-    unlistenMqttState = await listen<InverterState>('mqtt-state-update', (event) => {
-      ingestDiscovered(event.payload?.discovered_water_ev ?? undefined)
+    if (disposed) return
+    const unlisten = await listen<InverterState>('mqtt-state-update', (event) => {
+      if (!disposed) ingestDiscovered(event.payload?.discovered_water_ev ?? undefined)
     })
+    if (disposed) unlisten()
+    else unlistenMqttState = unlisten
   } catch (err) {
     logger.error('Config init failed:', err)
   }
 })
 
 onUnmounted(() => {
+  disposed = true
+  unlistenFeatures?.()
+  unlistenFeatures = null
   globalThis.removeEventListener('keydown', handleKeyDown)
   if (unlistenMqttState) {
     unlistenMqttState()

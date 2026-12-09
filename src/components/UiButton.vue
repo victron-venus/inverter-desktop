@@ -8,7 +8,9 @@
     :aria-pressed="toggle ? active : undefined"
     :title="unavailable ? 'Unavailable' : undefined"
   >
-    <Loader2 v-if="loading" :size="iconSize" class="animate-spin shrink-0" />
+    <slot v-if="loading" name="loading">
+      <Loader2 :size="iconSize" class="animate-spin shrink-0" />
+    </slot>
     <slot />
   </button>
 </template>
@@ -25,7 +27,7 @@ const props = withDefaults(
     active?: boolean
     /** When true, exposes aria-pressed from active */
     toggle?: boolean
-    /** Entity exists but HA state is unavailable/unknown — visual only, still clickable */
+    /** Control state is unavailable/unknown — visual only, still clickable */
     unavailable?: boolean
     disabled?: boolean
     loading?: boolean

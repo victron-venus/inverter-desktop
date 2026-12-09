@@ -1,0 +1,33 @@
+[package]
+name = "inverter-home-assistant-worker"
+version = "0.14.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Standalone desktop Home Assistant state and selected action worker"
+
+[workspace]
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
+inverter-worker-protocol = { path = "../worker-protocol" }
+futures-util = "=0.3.34"
+percent-encoding = "=2.3.2"
+reqwest = { version = "=0.13.5", features = ["json", "stream"] }
+semver = "=1.0.28"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["arbitrary_precision"] }
+tokio = { version = "=1.54.1", features = ["rt", "macros", "sync", "time", "net", "io-util"] }
+tokio-tungstenite = { version = "=0.30.0", features = ["rustls-tls-native-roots"] }
+url = "=2.5.9"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dev-dependencies]
+tokio-rustls = "=0.26.6"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# Preserve the locked upstream version with native key policies and bounded CA diagnostics.
+[patch.crates-io]
+rustls-platform-verifier = { path = "../../src-tauri/vendor/rustls-platform-verifier-0.7.0" }

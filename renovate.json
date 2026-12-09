@@ -1,0 +1,88 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "local>victron-venus/venus-os-ci-toolkit:renovate-fleet"
+  ],
+  "enabledManagers": [
+    "cargo",
+    "custom.jsonata",
+    "custom.regex",
+    "github-actions",
+    "gradle",
+    "npm",
+    "pip_requirements"
+  ],
+  "ignorePaths": [
+    "**/vendor/**",
+    "**/node_modules/**",
+    "**/fixtures/**",
+    "**/tools/browser-compatibility/**",
+    "security/provider/**",
+    "build-support/tls-armv7/**"
+  ],
+  "packageRules": [
+    {
+      "description": [
+        "Hold the Android Kotlin Gradle plugin at 2.4.21: the Android CI job runs",
+        "CodeQL's java-kotlin extractor over the Gradle build, and it aborts with",
+        "'Kotlin version 2.5.0 is too recent. CodeQL currently supports versions",
+        "below 2.4.30'. Lift this hold together with a CodeQL action that supports",
+        "Kotlin 2.5."
+      ],
+      "matchFileNames": [
+        "src-tauri/gen/android/build.gradle.kts"
+      ],
+      "matchPackageNames": [
+        "org.jetbrains.kotlin:kotlin-gradle-plugin"
+      ],
+      "allowedVersions": "<=2.4.21"
+    },
+    {
+      "matchManagers": [
+        "npm"
+      ],
+      "matchFileNames": [
+        "/^[^/]+$/"
+      ],
+      "matchPackageNames": [
+        "@commitlint/*"
+      ],
+      "groupName": "commitlint",
+      "groupSlug": "commitlint",
+      "separateMajorMinor": false,
+      "separateMinorPatch": false
+    },
+    {
+      "matchManagers": [
+        "npm"
+      ],
+      "matchFileNames": [
+        "/^[^/]+$/"
+      ],
+      "matchPackageNames": [
+        "@univerjs/*"
+      ],
+      "groupName": "univer",
+      "groupSlug": "univer",
+      "separateMajorMinor": false,
+      "separateMinorPatch": false
+    },
+    {
+      "matchManagers": [
+        "npm"
+      ],
+      "matchFileNames": [
+        "/^[^/]+$/"
+      ],
+      "matchPackageNames": [
+        "typescript"
+      ],
+      "allowedVersions": "<7"
+    }
+  ],
+  "pip_requirements": {
+    "managerFilePatterns": [
+      "/(^|/)requirements[^/]*\\.(txt|pip)$/"
+    ]
+  }
+}

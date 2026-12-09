@@ -173,6 +173,16 @@ impl MqttClient {
             .as_f64()
     }
 
+    /// Missing/malformed envelopes are not source invalidation. An explicit
+    /// {"value": null} is authoritative and must clear the previous phase.
+    fn parse_cerbo_grid_sample(payload: &str) -> Option<Option<f64>> {
+        let envelope = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+        match envelope.get("value")? {
+            serde_json::Value::Null => Some(None),
+            value => value.as_f64().map(Some),
+        }
+    }
+
     /// /TimeToGo arrives in seconds (null when idle -> parse_cerbo_value
     /// already yields None). Format like the inverter-control daemon does.
     pub(crate) fn format_time_to_go(secs: f64) -> Option<String> {
@@ -369,8 +379,20 @@ impl MqttClient {
                 entry.touch();
                 let s = &mut entry.data;
                 match path {
-                    "Ac/Grid/L1/Power" => s.g1 = val,
-                    "Ac/Grid/L2/Power" => s.g2 = val,
+                    "Ac/Grid/L1/Power" => {
+                        let Some(sample) = Self::parse_cerbo_grid_sample(payload) else {
+                            return false;
+                        };
+                        s.g1 = sample;
+                        s.g1_seen = true;
+                    }
+                    "Ac/Grid/L2/Power" => {
+                        let Some(sample) = Self::parse_cerbo_grid_sample(payload) else {
+                            return false;
+                        };
+                        s.g2 = sample;
+                        s.g2_seen = true;
+                    }
                     "Ac/Consumption/L1/Power" => s.t1 = val,
                     "Ac/Consumption/L2/Power" => s.t2 = val,
                     _ => return false,
@@ -408,7 +430,7 @@ impl MqttClient {
         }
         // Mark presence so the EV tile stays visible even when SOC/power are 0.
         cache.set_presence(kind);
-        // When cache.update returns false (TTL or 0-clobber), still re-apply the
+        // When cache.update returns false (TTL or negative SoC), still re-apply the
         // cached value to st so process_state_update's clone doesn't see None.
         match (kind, path) {
             ("ev", "Soc") => {
@@ -509,34 +531,49 @@ impl MqttClient {
     /// stays correct even with inverter-control down; empty maps leave the
     /// daemon data untouched.
     pub(super) fn apply_cerbo_to_state(devices: &CerboDevices, st: &mut InverterState) {
-        if !devices.batteries.is_empty() {
-            let mut batteries: Vec<Battery> =
-                devices.batteries.values().map(|e| e.data.clone()).collect();
-            // Time-to-go is only meaningful while charging/discharging; hide
-            // the stale value otherwise (daemon does the same gating).
-            for b in &mut batteries {
-                if !matches!(b.state.as_deref(), Some("Charging") | Some("Discharging")) {
-                    b.time_to_go = None;
-                }
-            }
-            // Bank totals come from the shunt alone; without it, leave the
-            // daemon's system-aggregate values untouched rather than summing
-            // overlapping battery services.
-            if let Some(shunt) = Self::find_shunt(&batteries) {
-                // Bank % is computed from pack voltage (HA "Battery %" paradigm):
-                // the shunt's own SoC counter reads a bogus 100% while charging.
-                // Computed here, not in the daemon, so it works with inverter-control down.
-                st.battery_soc = shunt.voltage.map(voltage_soc).or(st.battery_soc);
-                st.battery_voltage = shunt.voltage.or(st.battery_voltage);
-                st.battery_current = Some(shunt.current.unwrap_or(0.0));
-                st.battery_power = Some(shunt.power.unwrap_or(0.0));
-            }
-            Self::disambiguate_names(
-                &mut batteries,
-                &devices.batteries.keys().copied().collect::<Vec<_>>(),
-            );
-            st.batteries = Some(batteries);
+        Self::apply_batteries(devices, st);
+        Self::apply_chargers(devices, st);
+        Self::apply_solar_total(devices, st);
+        Self::apply_system(devices, st);
+        Self::apply_vebus(devices, st);
+        Self::apply_grid_totals(st);
+        Self::apply_acloads(devices, st);
+        Self::apply_discovered_devices(devices, st);
+    }
+
+    fn apply_batteries(devices: &CerboDevices, st: &mut InverterState) {
+        if devices.batteries.is_empty() {
+            return;
         }
+        let mut batteries: Vec<Battery> =
+            devices.batteries.values().map(|e| e.data.clone()).collect();
+        // Time-to-go is only meaningful while charging/discharging; hide
+        // the stale value otherwise (daemon does the same gating).
+        for b in &mut batteries {
+            if !matches!(b.state.as_deref(), Some("Charging") | Some("Discharging")) {
+                b.time_to_go = None;
+            }
+        }
+        // Bank totals come from the shunt alone; without it, leave the
+        // daemon's system-aggregate values untouched rather than summing
+        // overlapping battery services.
+        if let Some(shunt) = Self::find_shunt(&batteries) {
+            // Bank % is computed from pack voltage (HA "Battery %" paradigm):
+            // the shunt's own SoC counter reads a bogus 100% while charging.
+            // Computed here, not in the daemon, so it works with inverter-control down.
+            st.battery_soc = shunt.voltage.map(voltage_soc).or(st.battery_soc);
+            st.battery_voltage = shunt.voltage.or(st.battery_voltage);
+            st.battery_current = Some(shunt.current.unwrap_or(0.0));
+            st.battery_power = Some(shunt.power.unwrap_or(0.0));
+        }
+        Self::disambiguate_names(
+            &mut batteries,
+            &devices.batteries.keys().copied().collect::<Vec<_>>(),
+        );
+        st.batteries = Some(batteries);
+    }
+
+    fn apply_chargers(devices: &CerboDevices, st: &mut InverterState) {
         if !devices.chargers.is_empty() {
             let mut chargers: Vec<MpptCharger> =
                 devices.chargers.values().map(|e| e.data.clone()).collect();
@@ -559,141 +596,163 @@ impl MqttClient {
             );
             st.pv_inverters = Some(pv_inverters);
         }
-        // Chart/stat "solar total": prefer Cerbo maps; if only one side is on
-        // Cerbo, keep the other side from existing state (daemon fallback).
-        if devices.owns_solar() {
-            let mppt = if devices.owns_chargers() {
-                devices.chargers.values().filter_map(|e| e.data.power).sum()
-            } else {
-                st.mppt_total
-                    .or_else(|| st.mppt_individual.as_ref().map(|v| v.iter().sum()))
-                    .unwrap_or(0.0)
-            };
-            let pv = if devices.owns_pv() {
-                devices
-                    .pv_inverters
-                    .values()
-                    .filter_map(|e| e.data.power)
-                    .sum()
-            } else if let Some(ref invs) = st.pv_inverters {
-                invs.iter().filter_map(|p| p.power).sum()
-            } else {
-                st.pv_inverter_individual
-                    .as_ref()
-                    .map(|v| v.iter().sum())
-                    .unwrap_or(0.0)
-            };
-            st.solar_total = Some(mppt + pv);
+    }
+
+    /// Chart/stat "solar total": prefer Cerbo maps; if only one side is on
+    /// Cerbo, keep the other side from existing state (daemon fallback).
+    fn apply_solar_total(devices: &CerboDevices, st: &mut InverterState) {
+        if !devices.owns_solar() {
+            return;
         }
-        // Prefer systemcalc grid/consumption (same paths as inverter-control).
-        if let Some(entry) = devices.system.values().next() {
-            let s = &entry.data;
-            if let Some(g1) = s.g1 {
-                st.g1 = Some(g1);
+        let mppt = if devices.owns_chargers() {
+            devices.chargers.values().filter_map(|e| e.data.power).sum()
+        } else {
+            st.mppt_total
+                .or_else(|| st.mppt_individual.as_ref().map(|v| v.iter().sum()))
+                .unwrap_or(0.0)
+        };
+        let pv = if devices.owns_pv() {
+            devices
+                .pv_inverters
+                .values()
+                .filter_map(|e| e.data.power)
+                .sum()
+        } else if let Some(ref invs) = st.pv_inverters {
+            invs.iter().filter_map(|p| p.power).sum()
+        } else {
+            st.pv_inverter_individual
+                .as_ref()
+                .map(|v| v.iter().sum())
+                .unwrap_or(0.0)
+        };
+        st.solar_total = Some(mppt + pv);
+    }
+
+    /// Prefer systemcalc grid/consumption (same paths as inverter-control).
+    fn apply_system(devices: &CerboDevices, st: &mut InverterState) {
+        let Some(entry) = devices.system.values().next() else {
+            return;
+        };
+        let s = &entry.data;
+        if s.g1_seen {
+            st.g1 = s.g1;
+            st.grid_l1_available = Some(s.g1.is_some());
+        }
+        if s.g2_seen {
+            st.g2 = s.g2;
+            st.grid_l2_available = Some(s.g2.is_some());
+        }
+        if let Some(t1) = s.t1 {
+            st.t1 = Some(t1);
+        }
+        if let Some(t2) = s.t2 {
+            st.t2 = Some(t2);
+        }
+        match (st.t1, st.t2) {
+            (Some(t1), Some(t2)) => st.tt = Some(t1 + t2),
+            (Some(t1), None) => st.tt = Some(t1),
+            (None, Some(t2)) => st.tt = Some(t2),
+            _ => {}
+        }
+    }
+
+    fn apply_vebus(devices: &CerboDevices, st: &mut InverterState) {
+        let Some(entry) = devices.vebus.values().next() else {
+            return;
+        };
+        let v = &entry.data;
+        // Grid from vebus only when systemcalc has not filled it.
+        if st.g1.is_none() && st.grid_l1_available != Some(false) {
+            if let Some(l1) = v.l1_power {
+                st.g1 = Some(l1);
+                st.grid_l1_available = Some(true);
             }
-            if let Some(g2) = s.g2 {
-                st.g2 = Some(g2);
+        }
+        if st.g2.is_none() && st.grid_l2_available != Some(false) {
+            if let Some(l2) = v.l2_power {
+                st.g2 = Some(l2);
+                st.grid_l2_available = Some(true);
             }
-            if let Some(t1) = s.t1 {
-                st.t1 = Some(t1);
-            }
-            if let Some(t2) = s.t2 {
-                st.t2 = Some(t2);
-            }
+        }
+        if st.gt.is_none() {
             if let (Some(g1), Some(g2)) = (st.g1, st.g2) {
                 st.gt = Some(g1 + g2);
-            }
-            match (st.t1, st.t2) {
-                (Some(t1), Some(t2)) => st.tt = Some(t1 + t2),
-                (Some(t1), None) => st.tt = Some(t1),
-                (None, Some(t2)) => st.tt = Some(t2),
-                _ => {}
+            } else if let Some(ac_power) = v.ac_power {
+                st.gt = Some(ac_power);
             }
         }
+        // Live ESS setpoint + charger mode — chart/tile even without daemon.
+        if let Some(sp) = v.setpoint {
+            st.setpoint = Some(sp);
+        }
+        if let Some(ref mode) = v.inverter_state {
+            st.inverter_state = Some(mode.clone());
+        }
+    }
 
-        if let Some(entry) = devices.vebus.values().next() {
-            let v = &entry.data;
-            // Grid from vebus only when systemcalc has not filled it.
-            if st.g1.is_none() {
-                if let Some(l1) = v.l1_power {
-                    st.g1 = Some(l1);
-                }
+    fn apply_grid_totals(st: &mut InverterState) {
+        if st.grid_l1_available.is_none() && st.grid_l2_available.is_none() {
+            return;
+        }
+        // Sum only presently available phases. In particular, a current
+        // single-phase fallback must not include a cached meter L2 value.
+        st.gt = match (st.g1, st.g2) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+    }
+
+    fn apply_acloads(devices: &CerboDevices, st: &mut InverterState) {
+        if devices.acloads.is_empty() {
+            return;
+        }
+        // Stable instance-id keys for watts; names live in load_names so
+        // power updates never rekey the map back to bare ids.
+        let mut loads = std::collections::HashMap::new();
+        let mut names = std::collections::HashMap::new();
+        for (inst, entry) in &devices.acloads {
+            let id = inst.to_string();
+            if let Some(p) = entry.data.power {
+                loads.insert(id.clone(), p);
             }
-            if st.g2.is_none() {
-                if let Some(l2) = v.l2_power {
-                    st.g2 = Some(l2);
-                }
-            }
-            if st.gt.is_none() {
-                if let (Some(g1), Some(g2)) = (st.g1, st.g2) {
-                    st.gt = Some(g1 + g2);
-                } else if let Some(ac_power) = v.ac_power {
-                    st.gt = Some(ac_power);
-                }
-            }
-            // Live ESS setpoint + charger mode — chart/tile even without daemon.
-            if let Some(sp) = v.setpoint {
-                st.setpoint = Some(sp);
-            }
-            if let Some(ref mode) = v.inverter_state {
-                st.inverter_state = Some(mode.clone());
+            if let Some(n) = entry.data.display_name() {
+                names.insert(id, n.to_string());
             }
         }
-        if !devices.acloads.is_empty() {
-            // Stable instance-id keys for watts; names live in load_names so
-            // power updates never rekey the map back to bare ids.
-            let mut loads = std::collections::HashMap::new();
-            let mut names = std::collections::HashMap::new();
-            for (inst, entry) in &devices.acloads {
-                let id = inst.to_string();
-                if let Some(p) = entry.data.power {
-                    loads.insert(id.clone(), p);
-                }
-                if let Some(n) = entry.data.display_name() {
-                    names.insert(id, n.to_string());
-                }
-            }
-            st.loads = Some(loads);
-            // Preserve previously known names for instances that briefly lose
-            // CustomName publishes; only overwrite/extend, never wipe known names
-            // when the overlay has a partial name set.
-            let dest = st.load_names.get_or_insert_with(Default::default);
-            for (id, n) in names {
-                dest.insert(id, n);
-            }
+        st.loads = Some(loads);
+        // Preserve previously known names for instances that briefly lose
+        // CustomName publishes; only overwrite/extend, never wipe known names
+        // when the overlay has a partial name set.
+        let dest = st.load_names.get_or_insert_with(Default::default);
+        for (id, n) in names {
+            dest.insert(id, n);
         }
-        // Water & EV instance inventory for Config (stable instance order).
+    }
+
+    /// Build the water & EV instance inventory for Config (stable instance order).
+    fn apply_discovered_devices(devices: &CerboDevices, st: &mut InverterState) {
         let mut discovered = Vec::new();
-        for (inst, entry) in &devices.tanks {
-            discovered.push(DiscoveredInstance {
-                instance: *inst,
-                kind: "tank".to_string(),
-                name: entry.data.display_name().map(str::to_string),
-            });
-        }
-        for (inst, entry) in &devices.pumps {
-            discovered.push(DiscoveredInstance {
-                instance: *inst,
-                kind: "pump".to_string(),
-                name: entry.data.display_name().map(str::to_string),
-            });
-        }
-        for (inst, entry) in &devices.evs {
-            discovered.push(DiscoveredInstance {
-                instance: *inst,
-                kind: "ev".to_string(),
-                name: entry.data.display_name().map(str::to_string),
-            });
-        }
-        for (inst, entry) in &devices.evchargers {
-            discovered.push(DiscoveredInstance {
-                instance: *inst,
-                kind: "evcharger".to_string(),
-                name: entry.data.display_name().map(str::to_string),
-            });
-        }
+        Self::collect_discovered(&devices.tanks, "tank", &mut discovered);
+        Self::collect_discovered(&devices.pumps, "pump", &mut discovered);
+        Self::collect_discovered(&devices.evs, "ev", &mut discovered);
+        Self::collect_discovered(&devices.evchargers, "evcharger", &mut discovered);
         if !discovered.is_empty() {
             st.discovered_water_ev = Some(discovered);
+        }
+    }
+
+    fn collect_discovered(
+        entries: &BTreeMap<u32, TrackedEntry<NamedDevice>>,
+        kind: &str,
+        discovered: &mut Vec<DiscoveredInstance>,
+    ) {
+        for (inst, entry) in entries {
+            discovered.push(DiscoveredInstance {
+                instance: *inst,
+                kind: kind.to_string(),
+                name: entry.data.display_name().map(str::to_string),
+            });
         }
     }
 }
@@ -701,6 +760,57 @@ impl MqttClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_grid_null_clears_cached_phase_but_malformed_samples_do_not() {
+        let mut devices = CerboDevices::default();
+        let mut state = InverterState::default();
+        for (path, payload) in [
+            ("Ac/Grid/L1/Power", r#"{"value":-743}"#),
+            ("Ac/Grid/L2/Power", r#"{"value":-7}"#),
+        ] {
+            assert!(MqttClient::apply_device_message(
+                &mut devices,
+                "system",
+                0,
+                path,
+                payload
+            ));
+        }
+        MqttClient::apply_cerbo_to_state(&devices, &mut state);
+        assert_eq!(state.gt, Some(-750.0));
+        for payload in ["broken", r#"{}"#, r#"{"value":"invalid"}"#] {
+            assert!(!MqttClient::apply_device_message(
+                &mut devices,
+                "system",
+                0,
+                "Ac/Grid/L2/Power",
+                payload
+            ));
+        }
+        MqttClient::apply_cerbo_to_state(&devices, &mut state);
+        assert_eq!(state.g2, Some(-7.0));
+        assert!(MqttClient::apply_device_message(
+            &mut devices,
+            "system",
+            0,
+            "Ac/Grid/L2/Power",
+            r#"{"value":null}"#
+        ));
+        MqttClient::apply_cerbo_to_state(&devices, &mut state);
+        assert_eq!(state.g2, None);
+        assert_eq!(state.grid_l2_available, Some(false));
+        assert_eq!(state.gt, Some(-743.0));
+        assert!(MqttClient::apply_device_message(
+            &mut devices,
+            "system",
+            0,
+            "Ac/Grid/L1/Power",
+            r#"{"value":null}"#
+        ));
+        MqttClient::apply_cerbo_to_state(&devices, &mut state);
+        assert_eq!(state.gt, None);
+    }
 
     fn bat(name: &str, amps: f64) -> Battery {
         Battery {

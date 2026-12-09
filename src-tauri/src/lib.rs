@@ -1,17 +1,34 @@
+mod app_visibility;
 mod auth;
-mod camera;
+mod auth_password;
 mod config_backup;
+mod config_file_io;
 mod config_store;
-mod ha_session;
+mod gateway;
+mod gateway_actions;
+mod inverter_control;
+#[cfg(test)]
+#[path = "../mobile_build.rs"]
+mod mobile_build;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod mobile_credentials;
-mod release_info;
-use camera::download_camera_clip;
-#[cfg(desktop)]
-use camera::{is_camera_video_label, remove_camera_clip_file};
-mod gateway;
-mod ha_api;
+mod module_config;
 pub(crate) mod mqtt;
+mod notification_session;
+mod plugin_config;
+#[cfg(desktop)]
+pub mod plugins;
+mod release_info;
+#[cfg(desktop)]
+mod tariff_export;
+mod tls;
+#[cfg(all(test, desktop))]
+#[path = "../../tests/tls-policy/probe.rs"]
+mod tls_policy_tests;
+mod utc_time;
+
+#[cfg(all(desktop, feature = "native-media-smoke"))]
+pub use plugins::native_media_smoke::run as run_native_media_smoke;
 #[cfg(target_os = "macos")]
 mod tray_icon;
 
@@ -23,9 +40,13 @@ extern "C" {
 
 use gateway::GatewayClient;
 use log::{info, warn};
-use mqtt::{HeaderToggle, InverterState, MqttClient};
+use mqtt::{HeaderToggle, MqttClient, SetpointOverrideStatus};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
+
+// Serialize native read/validate/write cycles, including migration and import.
+// A stale frontend save is compared against the latest plugin declarations.
+static CONFIG_UPDATE_GATE: Mutex<()> = Mutex::new(());
 #[cfg(desktop)]
 use std::time::Duration;
 
@@ -33,88 +54,58 @@ use config_store::{load_config, save_config_encrypted};
 
 const DEFAULT_MQTT_HOST: &str = "Cerbo";
 const DEFAULT_MQTT_PORT: u16 = 1883;
+#[cfg(desktop)]
 const DEFAULT_HA_PORT: u16 = 8123;
-const HA_ENTITY_DOMAINS: &[&str] = &[
-    "switch",
-    "light",
-    "input_boolean",
-    "fan",
-    "cover",
-    "lock",
-    "media_player",
-    "scene",
-    "script",
-    "number",
-    "sensor",
-    "binary_sensor",
-    "climate",
-    "button",
-];
-
-/// Inverter-control flags owned by inverter-control. Always published to
-/// Cerbo MQTT `inverter/cmd/toggle` — never Home Assistant REST, even when
-/// `ha_use_direct_api` is on. Accepts `input_boolean.<key>` or bare `<key>`.
-const INVERTER_CONTROL_FLAGS: &[&str] = &[
-    "only_charging",
-    "no_feed",
-    "house_support",
-    "charge_battery",
-    "do_not_supply_charger",
-    "set_limit_to_ev_charger",
-    "minimize_charging",
-];
 #[cfg(desktop)]
 const ABOUT_WINDOW_W: f64 = 380.0;
 #[cfg(desktop)]
 const ABOUT_WINDOW_H: f64 = 320.0;
+#[cfg(desktop)]
 const CONFIG_WINDOW_W: f64 = 850.0;
+#[cfg(desktop)]
 const CONFIG_WINDOW_H: f64 = 700.0;
+#[cfg(desktop)]
 const CAMERA_VIDEO_WINDOW_W: f64 = 330.0;
 /// Exact 16:9 of W so object-contain fills without letterbox (round(330*9/16)=186).
+#[cfg(desktop)]
 const CAMERA_VIDEO_WINDOW_H: f64 = 186.0;
 /// Logical-pixel gap between stacked camera clip windows (0 = flush/seam). Also used as edge inset.
 #[cfg(desktop)]
 const CAMERA_VIDEO_WINDOW_MARGIN: f64 = 0.0;
-/// Window label prefix for ephemeral camera clip WebviewWindows (`camera-video-<uuid>`).
-const CAMERA_VIDEO_LABEL_PREFIX: &str = "camera-video-";
-
 #[cfg(desktop)]
 use tauri::WindowEvent;
 use tauri::{Emitter, Manager, State};
-use tauri_plugin_store::StoreExt;
 
 #[cfg(desktop)]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-struct DiscoveredEntity {
-    entity_id: String,
-    friendly_name: String,
-    domain: String,
-    state: String,
-}
 
 // Global state for the MQTT clients
 struct MqttState(Arc<Mutex<Option<MqttClient>>>);
 struct GatewayState(Arc<Mutex<Option<GatewayClient>>>);
 #[derive(Default)]
 struct InverterLifecycle(Mutex<()>);
-struct HaMqttState(Arc<Mutex<Option<MqttClient>>>);
-pub(crate) struct HaEntityStates(pub(crate) Arc<Mutex<HashMap<String, ha_api::HaEntityEntry>>>);
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-struct HaEntityConfig {
+struct HomeButtonConfig {
     id: String,
     label: String,
     entity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state_key: Option<String>,
     domain: String,
     enabled: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct FullConfig {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    modules: module_config::ModuleNamespaces,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    desktop_plugins: Vec<plugin_config::DesktopPluginConfig>,
     mqtt_host: String,
     mqtt_port: u16,
+    #[serde(default)]
+    mqtt_tls: bool,
     mqtt_login: Option<String>,
     mqtt_password: Option<String>,
     mqtt_ha_host: Option<String>,
@@ -138,14 +129,14 @@ struct FullConfig {
     ha_ev_clamp_entity: Option<String>,
     // Live power tiles prefer Cerbo GX MQTT (system/vebus/shunt/acload/MPPT/PV/EV/water).
     // Daemon inverter/state still supplies: daily_stats, solar_forecast, booleans,
-    // features, ess_mode, versions, dry_run, ui_config, console, HA connectivity flags.
+    // features, ess_mode, versions, dry_run, ui_config, HA connectivity flags.
     // HA entities cover washer/dryer/dishwasher (not merged from daemon).
     // Optional HA CT clamps if you prefer HA meters over Victron D-Bus:
     ha_consumption_clamps: Option<Vec<String>>,
     ha_generation_clamps: Option<Vec<String>>,
     color_scheme: Option<String>,
-    // unified entities config
-    ha_entities: Option<Vec<HaEntityConfig>>,
+    // Home buttons retain the legacy ha_entities key in saved settings.
+    ha_entities: Option<Vec<HomeButtonConfig>>,
     header_toggles_config: Option<Vec<HeaderToggle>>,
     portal_id: Option<String>,
     #[serde(default)]
@@ -165,17 +156,48 @@ struct FullConfig {
     /// Example: `http://ha:8123/api/camera_proxy/camera.front_door_snapshot`
     #[serde(default)]
     ring_snapshot_url_template: Option<String>,
+    /// Retained legacy live-view mappings; interpreted only by installed-package migration.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    camera_live_urls: std::collections::BTreeMap<String, String>,
     camera_enabled: bool,
     show_advanced_settings: Option<bool>,
+    #[serde(
+        default = "legacy_section_visible",
+        deserialize_with = "deserialize_section_visibility"
+    )]
     show_batteries: Option<bool>,
+    #[serde(
+        default = "legacy_section_visible",
+        deserialize_with = "deserialize_section_visibility"
+    )]
     show_solar_production: Option<bool>,
+    #[serde(
+        default = "legacy_section_visible",
+        deserialize_with = "deserialize_section_visibility"
+    )]
     show_active_loads: Option<bool>,
+    #[serde(
+        default = "legacy_section_visible",
+        deserialize_with = "deserialize_section_visibility"
+    )]
     show_daily_stats: Option<bool>,
+    #[serde(
+        default = "legacy_section_visible",
+        deserialize_with = "deserialize_section_visibility"
+    )]
     show_ev: Option<bool>,
     show_washer: Option<bool>,
     show_dryer: Option<bool>,
     show_dishwasher: Option<bool>,
+    #[serde(
+        default = "legacy_section_visible",
+        deserialize_with = "deserialize_section_visibility"
+    )]
     show_home_section: Option<bool>,
+    #[serde(
+        default = "legacy_section_visible",
+        deserialize_with = "deserialize_section_visibility"
+    )]
     show_header_toggles: Option<bool>,
     show_ha_sensors: Option<bool>,
     show_ha_numbers: Option<bool>,
@@ -183,22 +205,24 @@ struct FullConfig {
     show_ha_media: Option<bool>,
     show_ha_scenes: Option<bool>,
     show_ha_weather: Option<bool>,
-    show_console: Option<bool>,
     ha_appliance_entities: Option<std::collections::HashMap<String, String>>,
     auto_start: Option<bool>,
     auth_enabled: Option<bool>,
     auth_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     auth_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth_password_verifier: Option<auth_password::Verifier>,
     auth_biometric: Option<bool>,
 
-    /// When true, prefer remote inverter-gateway (Cloudflare Access + bearer) over LAN-only MQTT path (future live data).
+    /// Enable remote inverter-gateway as a data source alongside configured MQTT.
     #[serde(default)]
     gateway_enabled: bool,
-    /// Public HTTPS base URL, e.g. https://victron.example.com (no trailing slash required).
+    /// Direct or Cloudflare-protected HTTPS base URL (no trailing slash required).
     gateway_url: Option<String>,
-    /// Cloudflare Access Service Token Client ID (CF-Access-Client-Id).
+    /// Optional Cloudflare Access Service Token Client ID (CF-Access-Client-Id).
     gateway_access_client_id: Option<String>,
-    /// Cloudflare Access Service Token Client Secret (CF-Access-Client-Secret).
+    /// Optional Cloudflare Access Service Token Client Secret (CF-Access-Client-Secret).
     gateway_access_client_secret: Option<String>,
     /// Gateway API bearer (Authorization: Bearer … / GATEWAY_API_TOKEN).
     gateway_api_token: Option<String>,
@@ -206,6 +230,21 @@ struct FullConfig {
     /// First-run setup wizard completed. Missing in older configs → migrated in get_config.
     #[serde(default)]
     setup_completed: bool,
+}
+
+// A missing/null field in an existing store used to display the section. Preserve
+// that layout while FullConfig::default applies the leaner first-run defaults.
+fn legacy_section_visible() -> Option<bool> {
+    Some(true)
+}
+
+fn deserialize_section_visibility<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(
+        Option::<bool>::deserialize(deserializer)?.unwrap_or(true),
+    ))
 }
 
 fn default_evcharger_instance() -> Option<u32> {
@@ -219,8 +258,11 @@ fn default_ev_instance() -> Option<u32> {
 impl Default for FullConfig {
     fn default() -> Self {
         Self {
+            modules: module_config::ModuleNamespaces::new(),
+            desktop_plugins: Vec::new(),
             mqtt_host: DEFAULT_MQTT_HOST.to_string(),
             mqtt_port: DEFAULT_MQTT_PORT,
+            mqtt_tls: false,
             mqtt_login: None,
             mqtt_password: None,
             mqtt_ha_host: Some(DEFAULT_MQTT_HOST.to_string()),
@@ -258,30 +300,31 @@ impl Default for FullConfig {
             camera_topic: Some("kerberos/desktop/events".to_string()),
             frigate_base_url: None,
             ring_snapshot_url_template: None,
+            camera_live_urls: Default::default(),
             camera_enabled: true,
             show_advanced_settings: Some(false),
             show_batteries: Some(true),
             show_solar_production: Some(true),
-            show_active_loads: Some(true),
-            show_daily_stats: Some(true),
+            show_active_loads: Some(false),
+            show_daily_stats: Some(false),
             show_ev: Some(true),
             show_washer: Some(true),
             show_dryer: Some(true),
             show_dishwasher: Some(true),
-            show_home_section: Some(true),
-            show_header_toggles: Some(true),
+            show_home_section: Some(false),
+            show_header_toggles: Some(false),
             show_ha_sensors: Some(true),
             show_ha_numbers: Some(true),
             show_ha_covers: Some(true),
             show_ha_media: Some(true),
             show_ha_scenes: Some(true),
             show_ha_weather: Some(true),
-            show_console: Some(true),
             ha_appliance_entities: None,
             auto_start: Some(false),
             auth_enabled: Some(false),
             auth_username: None,
             auth_password: None,
+            auth_password_verifier: None,
             auth_biometric: Some(false),
             gateway_enabled: false,
             gateway_url: None,
@@ -293,7 +336,7 @@ impl Default for FullConfig {
     }
 }
 
-// Clear both owned inverter slots. The HA camera client has an independent lifetime.
+// Clear both owned inverter slots. Optional plugin workers have independent lifetimes.
 fn stop_inverter_clients(
     mqtt: &MqttState,
     gateway: &GatewayState,
@@ -326,17 +369,20 @@ fn disconnect_inverter(
     gateway_client: State<GatewayState>,
     lifecycle: State<InverterLifecycle>,
 ) -> Result<(), String> {
-    stop_inverter_clients(&mqtt_client, &gateway_client, &lifecycle)
+    stop_inverter_clients(&mqtt_client, &gateway_client, &lifecycle)?;
+    // The frontend retires its reactive transport identity before disconnecting;
+    // never broadcast an unscoped reset that could erase a replacement's status.
+    Ok(())
 }
 
 #[tauri::command]
 fn get_state(
     mqtt_client: State<MqttState>,
     gateway_client: State<GatewayState>,
-) -> Result<InverterState, String> {
+) -> Result<serde_json::Value, String> {
     if let Ok(g) = gateway_client.0.lock() {
         if let Some(ref client) = *g {
-            return Ok(client.get_state());
+            return client.get_scoped_state();
         }
     }
     let client = mqtt_client
@@ -344,33 +390,149 @@ fn get_state(
         .lock()
         .map_err(|e| format!("Internal error: {}", e))?;
     if let Some(ref client) = *client {
-        Ok(client.get_state())
+        client.get_scoped_state()
     } else {
         Err("MQTT client not connected".to_string())
     }
 }
 
-/// If the action is `toggle` and the entity is an inverter-control flag,
-/// inject an explicit `state` field so inverter-control's `_handle_toggle`
-/// sets the absolute value instead of flipping whatever it last saw.
-fn stamp_toggle_state(payload: &mut serde_json::Value, client: &MqttClient, action: &str) {
-    if action != "toggle" {
-        return;
+fn override_gateway(
+    gateway_client: &GatewayState,
+    expected_session: &str,
+) -> Result<
+    Option<(
+        gateway::GatewayHttpAuth,
+        notification_session::NotificationSession,
+    )>,
+    String,
+> {
+    gateway_client
+        .0
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .map(|client| {
+            Ok((
+                client.http_auth(),
+                client.override_session(expected_session)?,
+            ))
+        })
+        .transpose()
+}
+
+#[tauri::command]
+async fn get_setpoint_override(
+    notification_session: String,
+    mqtt_client: State<'_, MqttState>,
+    gateway_client: State<'_, GatewayState>,
+) -> Result<serde_json::Value, String> {
+    if let Some((auth, session)) = override_gateway(&gateway_client, &notification_session)? {
+        let status = gateway_actions::get_setpoint_override(&auth).await?;
+        return session
+            .override_payload(status)
+            .map_err(|error| error.to_string());
     }
-    let Some(entity) = payload.get("entity").and_then(|v| v.as_str()) else {
-        return;
-    };
-    if !is_inverter_control_flag(entity) {
-        return;
+    let (session, status) = mqtt_override_for_session(&mqtt_client, &notification_session)?;
+    session
+        .override_payload(status)
+        .map_err(|error| error.to_string())
+}
+
+fn mqtt_override_for_session(
+    mqtt_client: &MqttState,
+    expected_session: &str,
+) -> Result<
+    (
+        notification_session::NotificationSession,
+        SetpointOverrideStatus,
+    ),
+    String,
+> {
+    let guard = mqtt_client.0.lock().map_err(|e| e.to_string())?;
+    let client = guard.as_ref().ok_or("Cerbo MQTT is not connected")?;
+    let session = client.override_session(expected_session)?;
+    let status = client
+        .setpoint_override_status()
+        .ok_or("Current Setpoint Override status is unavailable; wait for fresh MQTT telemetry")?;
+    Ok((session, status))
+}
+
+fn override_acknowledgement_matches(
+    status: &SetpointOverrideStatus,
+    request_id: &str,
+    requested_value: Option<i32>,
+) -> Result<bool, String> {
+    if status.request_id.as_deref() != Some(request_id) {
+        return Ok(false);
     }
-    let key = entity.split('.').next_back().unwrap_or(entity);
-    let current = client.flag_state(key).unwrap_or(false);
-    let new_state = if !current { "on" } else { "off" };
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert(
-            "state".to_string(),
-            serde_json::Value::String(new_state.to_string()),
+    if let Some(error) = status.last_error.as_ref() {
+        return Err(error.clone());
+    }
+    if status.value != requested_value {
+        return Err(
+            "Cerbo acknowledged a different override value; check its current status".into(),
         );
+    }
+    Ok(true)
+}
+
+// Called only after a single successful enqueue. Losing the source does not
+// establish whether Cerbo applied the command, so do not imply cancellation.
+fn mqtt_override_acknowledgement(
+    mqtt_client: &MqttState,
+    expected_session: &str,
+    request_id: &str,
+    requested_value: Option<i32>,
+) -> Result<Option<serde_json::Value>, String> {
+    let (session, status) = mqtt_override_for_session(mqtt_client, expected_session).map_err(|reason|
+        format!("Override request was sent, but its acknowledgement was not observed; the result is uncertain. Check current status before trying again. {reason}"))?;
+    if !override_acknowledgement_matches(&status, request_id, requested_value)? {
+        return Ok(None);
+    }
+    session
+        .override_payload(status)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn set_setpoint_override(
+    value: Option<i32>,
+    notification_session: String,
+    mqtt_client: State<'_, MqttState>,
+    gateway_client: State<'_, GatewayState>,
+) -> Result<serde_json::Value, String> {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    if let Some((auth, session)) = override_gateway(&gateway_client, &notification_session)? {
+        let status = gateway_actions::set_setpoint_override(&auth, value, &request_id).await?;
+        return session
+            .override_payload(status)
+            .map_err(|error| error.to_string());
+    }
+    {
+        let guard = mqtt_client.0.lock().map_err(|e| e.to_string())?;
+        let client = guard
+            .as_ref()
+            .ok_or("Connect to Cerbo MQTT to change the override")?;
+        // Validate the displayed producer while holding the slot through enqueue.
+        // A changed source is an error, never a reason to replay on its replacement.
+        client.request_setpoint_override(value, &request_id, &notification_session)?;
+    }
+    // Confirm daemon acceptance instead of presenting MQTT enqueue as success.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(status) =
+            mqtt_override_acknowledgement(&mqtt_client, &notification_session, &request_id, value)?
+        {
+            return Ok(status);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(
+                "Cerbo has not confirmed the override. Check its connection and current status."
+                    .into(),
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
 
@@ -380,202 +542,88 @@ async fn perform_action(
     payload: serde_json::Value,
     app: tauri::AppHandle,
     mqtt_client: State<'_, MqttState>,
+    gateway_client: State<'_, GatewayState>,
 ) -> Result<(), String> {
-    info!("perform_action: action={}, payload={}", action, payload);
+    info!("perform_action: action={}", action);
+    if action == "electricity_tariff" {
+        inverter_control::validate_tariff_command(&payload)?;
+    }
 
-    // Water control goes only through dbus-pump's writable /Mode via the GX
-    // MQTT-API (single control plane) - never straight to Home Assistant.
+    // Water writes remain on the GX /Mode control plane through the active
+    // transport. Validate before integer conversion; malformed input must not
+    // silently turn into Auto or wrap to another mode.
     if action == "water_mode" {
-        let which = payload.get("which").and_then(|v| v.as_str()).unwrap_or("");
-        let mode = payload.get("mode").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+        let (which, mode) = gateway_actions::water_payload(&payload)?;
+        if let Some(auth) = active_gateway_auth(&gateway_client)? {
+            let config = load_config(&app)?;
+            return gateway_actions::perform(
+                &auth,
+                &action,
+                payload,
+                configured_gateway_instances(&config),
+            )
+            .await;
+        }
         let client = mqtt_client
             .0
             .lock()
-            .map_err(|e| format!("Internal error: {}", e))?;
+            .map_err(|e| format!("Internal error: {e}"))?;
         return match client.as_ref() {
-            Some(c) => c.set_water_mode(which, mode),
-            None => Err("MQTT client not connected".to_string()),
+            Some(client) => client.set_water_mode(which, mode),
+            None => Err("Neither MQTT nor IGW is connected".into()),
         };
     }
 
-    let config = load_config(&app)?;
+    validate_core_action_target(&payload)?;
 
-    let entity_id = payload.get("entity").and_then(|v| v.as_str());
+    perform_inverter_action(&action, payload, &mqtt_client, &gateway_client).await
+}
 
-    // HA REST is for home devices (garage, recliner, laundry, EV, covers, …).
-    // Inverter-control flags always go to Cerbo MQTT — ha_use_direct_api does
-    // not apply to them (inverter-control no longer reads HA for those 7).
-    let ha_direct =
-        config.ha_use_direct_api && config.ha_url.is_some() && config.ha_longlived_token.is_some();
-    if should_use_ha_rest(entity_id, ha_direct) {
-        if let Some(entity) = entity_id {
-            let domain = entity.split('.').next().unwrap_or("");
-            // For switch/input_boolean/light entities, always prefer HA API
-            let client = ha_api::HaApiClient::new(
-                config.ha_url.as_deref().unwrap_or(""),
-                config.ha_port,
-                config.ha_longlived_token.as_deref().unwrap_or(""),
-            )
-            .await?;
-
-            match domain {
-                "cover" => {
-                    let position = payload
-                        .get("position")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as u8;
-                    client.set_cover_position(entity, position).await?;
-                }
-                "media_player" => {
-                    let mp_action = payload
-                        .get("mp_action")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("toggle");
-                    match mp_action {
-                        "play" => client.media_player_play(entity).await?,
-                        "pause" => client.media_player_pause(entity).await?,
-                        "stop" => client.media_player_stop(entity).await?,
-                        _ => {
-                            // toggle: on/off
-                            let states = client.get_states().await?;
-                            let state = states.iter().find(|s| s.entity_id == entity);
-                            if let Some(s) = state {
-                                if s.state == "on" {
-                                    client.turn_off(entity).await?
-                                } else {
-                                    client.turn_on(entity).await?
-                                }
-                            }
-                        }
-                    }
-                }
-                "number" => {
-                    let value = payload.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    client
-                        .call_service(
-                            entity,
-                            "number",
-                            "set_value",
-                            serde_json::json!({ "value": value }),
-                        )
-                        .await?;
-                }
-                "scene" => {
-                    client.scene_activate(entity).await?;
-                }
-                "button" => {
-                    client
-                        .call_service(entity, "button", "press", serde_json::json!({}))
-                        .await?;
-                }
-                _ => {
-                    let states = client.get_states().await?;
-                    let state = states.iter().find(|s| s.entity_id == entity);
-                    match state {
-                        Some(s) => {
-                            if s.state == "on" {
-                                client.turn_off(entity).await?
-                            } else {
-                                client.turn_on(entity).await?
-                            }
-                        }
-                        None => {
-                            // Entity not found in HA, fallback to MQTT
-                            log::warn!("Entity {} not found in HA, falling back to MQTT", entity);
-                            let mqtt_client = mqtt_client
-                                .0
-                                .lock()
-                                .map_err(|e| format!("Lock error: {}", e))?;
-                            let c = mqtt_client
-                                .as_ref()
-                                .ok_or_else(|| "MQTT client not connected".to_string())?;
-                            c.publish_command(&action, payload.clone())
-                                .map_err(|e| format!("MQTT error: {}", e))?;
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-            return Ok(());
+fn validate_core_action_target(payload: &serde_json::Value) -> Result<(), String> {
+    if let Some(entity) = payload.get("entity") {
+        if !entity.as_str().is_some_and(inverter_control::is_flag) {
+            return Err("This device control requires an installed plugin".into());
         }
     }
+    Ok(())
+}
 
-    info!("perform_action: MQTT fallback for action={}", action);
-    let client = mqtt_client
+fn active_gateway_auth(client: &GatewayState) -> Result<Option<gateway::GatewayHttpAuth>, String> {
+    Ok(client
         .0
         .lock()
-        .map_err(|e| format!("Internal error: {}", e))?;
-    let client = client
+        .map_err(|e| format!("Internal error: {e}"))?
         .as_ref()
-        .ok_or_else(|| "MQTT client not connected".to_string())?;
+        .map(GatewayClient::http_auth))
+}
 
-    // Inverter-control flags: send an explicit `state` so inverter-control's
-    // _handle_toggle can set the absolute value, rather than flipping whatever
-    // it last saw (and getting out of sync if a click was lost in flight).
-    let mut payload = payload;
-    stamp_toggle_state(&mut payload, client, &action);
+fn configured_gateway_instances(config: &FullConfig) -> gateway::GatewayInstances {
+    gateway::GatewayInstances {
+        water_tank: config.water_tank_instance,
+        water_pump: config.water_pump_instance,
+        water_valve: config.water_valve_instance,
+        ev: config.ev_instance,
+        evcharger: config.evcharger_instance,
+    }
+}
 
+async fn perform_inverter_action(
+    action: &str,
+    payload: serde_json::Value,
+    mqtt: &MqttState,
+    gateway: &GatewayState,
+) -> Result<(), String> {
+    // Active slots select the transport, not saved gateway_enabled (MQTT can be
+    // preferred while IGW is configured for failover). Never retry a failed POST
+    // on MQTT: the gateway may already have accepted the command.
+    if let Some(auth) = active_gateway_auth(gateway)? {
+        return gateway_actions::perform(&auth, action, payload, Default::default()).await;
+    }
+    let client = mqtt.0.lock().map_err(|e| format!("Internal error: {e}"))?;
+    let client = client.as_ref().ok_or("Neither MQTT nor IGW is connected")?;
     client
-        .publish_command(&action, payload)
+        .publish_command(action, payload)
         .map_err(|e| e.to_string())
-}
-
-fn is_ha_entity(entity_id: &str) -> bool {
-    let domain = entity_id.split('.').next().unwrap_or("");
-    HA_ENTITY_DOMAINS.contains(&domain)
-}
-
-/// Bare key (`only_charging`) or HA-style id (`input_boolean.only_charging`).
-pub(crate) fn is_inverter_control_flag(entity_or_id: &str) -> bool {
-    let key = entity_or_id.split('.').next_back().unwrap_or("").trim();
-    INVERTER_CONTROL_FLAGS.contains(&key)
-}
-
-/// HA REST is for home devices only — inverter-control flags always go to MQTT.
-fn should_use_ha_rest(entity_id: Option<&str>, ha_direct: bool) -> bool {
-    if !ha_direct {
-        return false;
-    }
-    match entity_id {
-        Some(e) => is_ha_entity(e) && !is_inverter_control_flag(e),
-        None => false,
-    }
-}
-
-/// Build HA WebSocket URL from config, handling host:port format properly.
-fn build_ws_url(ha_url: &str, ha_port: Option<u16>) -> String {
-    let url = ha_url.trim();
-
-    // Determine ws:// or wss:// prefix
-    let (prefix, rest) = if let Some(stripped) = url.strip_prefix("https://") {
-        ("wss://", stripped)
-    } else if let Some(stripped) = url.strip_prefix("http://") {
-        ("ws://", stripped)
-    } else {
-        ("ws://", url)
-    };
-
-    // rest may be "host:port", "host", "[ipv6]:port", "[ipv6]", or "host/path"
-    let host_part = rest.split('/').next().unwrap_or(rest);
-    let port = if host_part.starts_with('[') {
-        // IPv6: [::1]:port or [::1]
-        let bracket_end = host_part.find(']');
-        let has_port = bracket_end.is_some_and(|i| {
-            host_part.len() > i + 1 && host_part.as_bytes().get(i + 1) == Some(&b':')
-        });
-        if has_port {
-            String::new()
-        } else {
-            format!(":{}", ha_port.unwrap_or(8123))
-        }
-    } else if host_part.contains(':') {
-        // IPv4 with port
-        String::new()
-    } else {
-        format!(":{}", ha_port.unwrap_or(8123))
-    };
-
-    format!("{}{}{}/api/websocket", prefix, host_part, port)
 }
 
 /// True when an existing install looks already configured (migrate setup_completed).
@@ -603,111 +651,119 @@ fn needs_setup(config: &FullConfig, had_saved_config: bool) -> bool {
     !resolve_setup_completed(config, had_saved_config)
 }
 
+/// Read an environment variable, treating blanks as absent.
+#[cfg(desktop)]
+fn env_seed(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// Seed legacy HA/discovery settings from `HA_SERVER` without persisting them.
+#[cfg(desktop)]
+fn seed_server_from_env(config: &mut FullConfig, server: &str) {
+    let url_base = if server.contains("://") {
+        server.to_string()
+    } else {
+        format!("http://{}", server)
+    };
+
+    let host_part = url_base
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let host_only = host_part
+        .split('/')
+        .next()
+        .unwrap_or(host_part)
+        .split(':')
+        .next()
+        .unwrap_or(host_part);
+
+    config.ha_url = Some(format!("http://{}", host_only));
+    config.mqtt_ha_host = Some(host_only.to_string());
+
+    let port = host_part.split(':').nth(1).and_then(|port_str| {
+        port_str
+            .split('/')
+            .next()
+            .unwrap_or(port_str)
+            .parse::<u16>()
+            .ok()
+    });
+    if let Some(port) = port {
+        config.ha_port = Some(port);
+        info!("Config: Parsed port {} from HA_SERVER", port);
+    }
+    info!(
+        "Config: Seeded ha_url={:?}, mqtt_ha_host={:?}",
+        config.ha_url, config.mqtt_ha_host
+    );
+}
+
+/// Auto-fill onboarding settings from environment variables on first run.
+#[cfg(desktop)]
+fn seed_config_from_env(config: &mut FullConfig) {
+    if let Some(server) = env_seed("HA_SERVER") {
+        info!("Config: Found HA_SERVER={}", server);
+        seed_server_from_env(config, &server);
+    }
+    if let Some(token) = env_seed("HA_TOKEN") {
+        info!("Config: Found HA_TOKEN (length={})", token.len());
+        config.ha_longlived_token = Some(token);
+    }
+    if let Some(user) = env_seed("HA_MQTT_USER") {
+        info!("Config: Found HA_MQTT_USER={}", user);
+        config.mqtt_ha_login = Some(user);
+    }
+    if let Some(pwd) = env_seed("HA_MQTT_PWD") {
+        info!("Config: Found HA_MQTT_PWD");
+        config.mqtt_ha_password = Some(pwd);
+    }
+    if config.ha_url.is_some() && config.ha_longlived_token.is_some() {
+        info!("Config: Retaining legacy direct HA preference for optional migration");
+        config.ha_use_direct_api = true;
+    }
+}
+
+/// Backfill legacy defaults, reporting whether an existing install needs a save.
+#[allow(unused_mut)]
+fn backfill_defaults(config: &mut FullConfig, had_saved_config: bool) -> bool {
+    let mut persist = false;
+    #[cfg(desktop)]
+    if config.ha_port.is_none() {
+        config.ha_port = Some(DEFAULT_HA_PORT);
+        persist |= had_saved_config;
+    }
+    if config.mqtt_port == 0 {
+        config.mqtt_port = DEFAULT_MQTT_PORT;
+        persist |= had_saved_config;
+    }
+    #[cfg(desktop)]
+    if config.mqtt_ha_port.is_none() {
+        config.mqtt_ha_port = Some(DEFAULT_MQTT_PORT);
+        persist |= had_saved_config;
+    }
+    persist
+}
+
 #[tauri::command]
 fn get_config(app: tauri::AppHandle) -> Result<FullConfig, String> {
+    let _update = CONFIG_UPDATE_GATE
+        .lock()
+        .map_err(|_| "Config update lock failed")?;
     let mut config = load_config(&app)?;
 
-    let store = app
-        .store_builder("config.json")
-        .build()
-        .map_err(|e| format!("Failed to build store: {}", e))?;
-
-    let had_saved_config = store.get("config").is_some();
-    let is_first_run = !had_saved_config;
+    let had_saved_config = config_store::has_saved_config(&app)?;
 
     // Persist only real migrations / backfills for existing installs — never burn first-run.
     let mut persist = false;
 
-    if is_first_run {
+    // Auto-fill from env ONLY on first run (in-memory; wizard must save).
+    #[cfg(desktop)]
+    if !had_saved_config {
         info!("Config: First run detected. Checking environment variables for seeding...");
-        // Auto-fill from env ONLY on first run (in-memory; wizard must save).
-        if let Ok(server) = std::env::var("HA_SERVER") {
-            if !server.is_empty() {
-                info!("Config: Found HA_SERVER={}", server);
-                let url_base = if server.contains("://") {
-                    server.clone()
-                } else {
-                    format!("http://{}", server)
-                };
-
-                let host_part = url_base
-                    .trim_start_matches("http://")
-                    .trim_start_matches("https://");
-                let host_only = host_part
-                    .split('/')
-                    .next()
-                    .unwrap_or(host_part)
-                    .split(':')
-                    .next()
-                    .unwrap_or(host_part);
-
-                config.ha_url = Some(format!("http://{}", host_only));
-                config.mqtt_ha_host = Some(host_only.to_string());
-
-                if let Some(port_str) = host_part.split(':').nth(1) {
-                    if let Ok(port) = port_str
-                        .split('/')
-                        .next()
-                        .unwrap_or(port_str)
-                        .parse::<u16>()
-                    {
-                        config.ha_port = Some(port);
-                        info!("Config: Parsed port {} from HA_SERVER", port);
-                    }
-                }
-                info!(
-                    "Config: Seeded ha_url={:?}, mqtt_ha_host={:?}",
-                    config.ha_url, config.mqtt_ha_host
-                );
-            }
-        }
-
-        if let Ok(token) = std::env::var("HA_TOKEN") {
-            if !token.is_empty() {
-                info!("Config: Found HA_TOKEN (length={})", token.len());
-                config.ha_longlived_token = Some(token);
-            }
-        }
-
-        if let Ok(user) = std::env::var("HA_MQTT_USER") {
-            if !user.is_empty() {
-                info!("Config: Found HA_MQTT_USER={}", user);
-                config.mqtt_ha_login = Some(user);
-            }
-        }
-
-        if let Ok(pwd) = std::env::var("HA_MQTT_PWD") {
-            if !pwd.is_empty() {
-                info!("Config: Found HA_MQTT_PWD");
-                config.mqtt_ha_password = Some(pwd);
-            }
-        }
-
-        if config.ha_url.is_some() && config.ha_longlived_token.is_some() {
-            info!("Config: Auto-enabling direct HA API");
-            config.ha_use_direct_api = true;
-        }
+        seed_config_from_env(&mut config);
     }
 
-    // Default values if missing (backward compatibility)
-    if config.ha_port.is_none() {
-        config.ha_port = Some(DEFAULT_HA_PORT);
-        if had_saved_config {
-            persist = true;
-        }
-    }
-    if config.mqtt_port == 0 {
-        config.mqtt_port = DEFAULT_MQTT_PORT;
-        if had_saved_config {
-            persist = true;
-        }
-    }
-    if config.mqtt_ha_port.is_none() {
-        config.mqtt_ha_port = Some(DEFAULT_MQTT_PORT);
-        if had_saved_config {
-            persist = true;
-        }
-    }
+    persist |= backfill_defaults(&mut config, had_saved_config);
 
     // Migrate existing installs: do not show wizard for users who already have config.
     if resolve_setup_completed(&config, had_saved_config) && !config.setup_completed {
@@ -720,26 +776,129 @@ fn get_config(app: tauri::AppHandle) -> Result<FullConfig, String> {
         save_config_encrypted(&app, &config)?;
     }
 
-    Ok(config)
+    Ok(public_core_config(config))
+}
+
+/// Core editors never receive retained module credentials or private live-view URLs.
+fn public_core_config(mut config: FullConfig) -> FullConfig {
+    config.modules = module_config::portable(&config.modules);
+    config.camera_live_urls.clear();
+    config.auth_password = None;
+    config.auth_password_verifier = None;
+    config
+}
+
+#[cfg(test)]
+mod auth_storage_projection_tests {
+    use super::*;
+
+    #[test]
+    fn core_settings_and_portable_backups_never_expose_authentication_secrets() {
+        let mut config = FullConfig {
+            auth_enabled: Some(true),
+            auth_username: Some("operator".into()),
+            auth_password: Some("local password".into()),
+            ..Default::default()
+        };
+        auth_password::migrate(&mut config).unwrap();
+        let projected = public_core_config(config.clone());
+        let public = serde_json::to_value(projected).unwrap();
+        assert!(public.get("auth_password").is_none());
+        assert!(public.get("auth_password_verifier").is_none());
+        let mut backup = config_backup::redacted(&config).unwrap();
+        assert!(backup.get("auth_password").is_none());
+        assert!(backup.get("auth_password_verifier").is_none());
+        backup["auth_password"] = serde_json::json!("attacker password");
+        backup["auth_password_verifier"] = serde_json::json!("attacker verifier");
+        let restored = config_backup::restore(&backup.to_string(), &config).unwrap();
+        assert_eq!(
+            restored.auth_password_verifier,
+            config.auth_password_verifier
+        );
+        assert!(restored.auth_password.is_none());
+    }
+}
+
+fn preserve_private_camera_config(
+    config: &mut FullConfig,
+    previous: &FullConfig,
+) -> Result<(), String> {
+    // Omission (including a core reset) keeps local mappings. This core IPC cannot
+    // create, retarget or remove private mappings owned by package migration.
+    if !config.camera_live_urls.is_empty() && config.camera_live_urls != previous.camera_live_urls {
+        return Err("Private camera mappings cannot be changed through core settings".into());
+    }
+    config.camera_live_urls = previous.camera_live_urls.clone();
+    Ok(())
+}
+
+/// Validate and normalise a submitted config against the stored one.
+fn prepare_saved_config(
+    app: &tauri::AppHandle,
+    config: &mut FullConfig,
+    previous: &FullConfig,
+    desktop_plugins_expected: Option<&[plugin_config::DesktopPluginConfig]>,
+) -> Result<(), String> {
+    auth::require_session(app)?;
+    auth_password::prepare_save(config, previous)?;
+    // Password derivation runs in the enclosing IPC spawn_blocking handler.
+    // A session can expire or be revoked while it runs.
+    auth::require_session(app)?;
+    plugin_config::reconcile_for_save(
+        &mut config.desktop_plugins,
+        &previous.desktop_plugins,
+        desktop_plugins_expected,
+    )?;
+    preserve_private_camera_config(config, previous)?;
+    config.modules =
+        module_config::merge_for_save(std::mem::take(&mut config.modules), &previous.modules)?;
+    auth::validate_policy(config)?;
+    // Any explicit save (wizard or Config UI) completes first-run setup.
+    config.setup_completed = true;
+    Ok(())
+}
+
+#[cfg(desktop)]
+fn notify_plugins_of_config_change(
+    app: &tauri::AppHandle,
+    previous: &FullConfig,
+    config: &FullConfig,
+) {
+    if previous.desktop_plugins != config.desktop_plugins {
+        plugins::bridge::configuration_changed(app);
+    }
 }
 
 #[tauri::command]
-async fn save_config(app: tauri::AppHandle, mut config: FullConfig) -> Result<(), String> {
+fn save_config(
+    app: tauri::AppHandle,
+    #[allow(unused_variables)] window: tauri::WebviewWindow,
+    mut config: FullConfig,
+    desktop_plugins_expected: Option<Vec<plugin_config::DesktopPluginConfig>>,
+) -> Result<(), String> {
+    let _update = CONFIG_UPDATE_GATE
+        .lock()
+        .map_err(|_| "Config update lock failed")?;
     let previous = load_config(&app)?;
-    auth::validate_policy(&config)?;
-    // Any explicit save (wizard or Config UI) completes first-run setup.
-    config.setup_completed = true;
+    prepare_saved_config(
+        &app,
+        &mut config,
+        &previous,
+        desktop_plugins_expected.as_deref(),
+    )?;
+    #[cfg(desktop)]
+    plugins::bridge::save_configuration(&app, &window, &previous, &config)?;
+    #[cfg(mobile)]
     save_config_encrypted(&app, &config)?;
-    // Fixed / newly configured entity IDs should be polled again without app restart.
-    ha_api::clear_entity_skip_list();
-    ha_api::notify_config_changed();
     auth::revoke_if_policy_changed(&app, &previous, &config)?;
+    #[cfg(desktop)]
+    notify_plugins_of_config_change(&app, &previous, &config);
     Ok(())
 }
 
 #[tauri::command]
 async fn backup_config(app: tauri::AppHandle) -> Result<bool, String> {
-    use tauri_plugin_dialog::{DialogExt, FilePath};
+    use tauri_plugin_dialog::DialogExt;
 
     let file = app
         .dialog()
@@ -748,23 +907,30 @@ async fn backup_config(app: tauri::AppHandle) -> Result<bool, String> {
         .add_filter("JSON", &["json"])
         .blocking_save_file();
 
-    let path = match file {
-        Some(FilePath::Path(p)) => p,
-        // User cancelled the dialog
-        _ => return Ok(false),
+    let file = match file {
+        Some(file) => file,
+        None => return Ok(false),
     };
 
-    let config = config_backup::redacted(&load_config(&app)?)?;
+    let mut source = load_config(&app)?;
+    #[cfg(desktop)]
+    source
+        .modules
+        .extend(plugins::bridge::portable_modules(&app).await?);
+    let config = config_backup::redacted(&source)?;
     let json = serde_json::to_string_pretty(&config)
         .map_err(|e| format!("Failed to serialize config: {}", e))?;
-    std::fs::write(&path, json).map_err(|e| format!("Failed to write backup file: {}", e))?;
-    info!("Config backed up to {}", path.display());
+    config_file_io::write(&app, file, &json)?;
+    info!("Config backup saved");
     Ok(true)
 }
 
 #[tauri::command]
-async fn restore_config(app: tauri::AppHandle) -> Result<bool, String> {
-    use tauri_plugin_dialog::{DialogExt, FilePath};
+async fn restore_config(
+    app: tauri::AppHandle,
+    #[allow(unused_variables)] window: tauri::WebviewWindow,
+) -> Result<bool, String> {
+    use tauri_plugin_dialog::DialogExt;
 
     let file = app
         .dialog()
@@ -772,20 +938,24 @@ async fn restore_config(app: tauri::AppHandle) -> Result<bool, String> {
         .add_filter("JSON", &["json"])
         .blocking_pick_file();
 
-    let path = match file {
-        Some(FilePath::Path(p)) => p,
-        // User cancelled the dialog
-        _ => return Ok(false),
+    let file = match file {
+        Some(file) => file,
+        None => return Ok(false),
     };
 
-    let content =
-        std::fs::read_to_string(&path).map_err(|e| format!("Failed to read backup file: {}", e))?;
-    let previous = load_config(&app)?;
-    let config = config_backup::restore(&content, &previous)?;
-    save_config_encrypted(&app, &config)?;
-    ha_api::clear_entity_skip_list();
-    ha_api::notify_config_changed();
-    info!("Config restored from {}", path.display());
+    let content = config_file_io::read(&app, file)?;
+    #[cfg(desktop)]
+    plugins::bridge::restore_configuration(&app, &window, content).await?;
+    #[cfg(mobile)]
+    {
+        let _update = CONFIG_UPDATE_GATE
+            .lock()
+            .map_err(|_| "Config update lock failed")?;
+        let previous = load_config(&app)?;
+        let config = config_backup::restore(&content, &previous)?;
+        save_config_encrypted(&app, &config)?;
+    }
+    info!("Config backup restored");
     Ok(true)
 }
 
@@ -850,6 +1020,7 @@ async fn acknowledge_victron_banner(
 async fn connect_mqtt(
     host: String,
     port: u16,
+    tls: Option<bool>,
     username: Option<String>,
     password: Option<String>,
     portal_id: Option<String>,
@@ -858,12 +1029,61 @@ async fn connect_mqtt(
     water_valve_instance: Option<u32>,
     evcharger_instance: Option<u32>,
     ev_instance: Option<u32>,
-    camera_topic: Option<String>,
+    notification_session: String,
     app: tauri::AppHandle,
     mqtt_client: State<'_, MqttState>,
     gateway_client: State<'_, GatewayState>,
     lifecycle: State<'_, InverterLifecycle>,
 ) -> Result<(), String> {
+    connect_mqtt_impl(
+        host,
+        port,
+        tls.unwrap_or(false),
+        username,
+        password,
+        portal_id,
+        water_tank_instance,
+        water_pump_instance,
+        water_valve_instance,
+        evcharger_instance,
+        ev_instance,
+        notification_session,
+        app,
+        mqtt_client,
+        gateway_client,
+        lifecycle,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_mqtt_impl(
+    host: String,
+    port: u16,
+    tls: bool,
+    username: Option<String>,
+    password: Option<String>,
+    portal_id: Option<String>,
+    water_tank_instance: Option<u32>,
+    water_pump_instance: Option<u32>,
+    water_valve_instance: Option<u32>,
+    evcharger_instance: Option<u32>,
+    ev_instance: Option<u32>,
+    notification_session: String,
+    app: tauri::AppHandle,
+    mqtt_client: State<'_, MqttState>,
+    gateway_client: State<'_, GatewayState>,
+    lifecycle: State<'_, InverterLifecycle>,
+) -> Result<(), String> {
+    let notification_session =
+        notification_session::NotificationSession::new(notification_session)?;
+    let mut client = MqttClient::new(
+        host,
+        port,
+        username,
+        password,
+        "inverter-dashboard-desktop".to_string(),
+    );
     // Serialize shutdown, startup and slot installation across Tauri command threads.
     let _lifecycle = lifecycle
         .0
@@ -889,15 +1109,15 @@ async fn connect_mqtt(
             old.stop();
         }
     }
-    let mut client = MqttClient::new(
-        host,
-        port,
-        username,
-        password,
-        "inverter-dashboard-desktop".to_string(),
-    );
-    client.set_ha_entity_states(app.state::<HaEntityStates>().0.clone());
-    client.set_app_handle(app);
+    // A newly saved config may be invalid. Stop the old source before rejecting
+    // it so controls cannot target an old broker under the new endpoint's UI.
+    let _ = notification_session::SessionAppHandle::new(app.clone(), notification_session.clone())
+        .emit(
+            "setpoint-override-update",
+            Option::<SetpointOverrideStatus>::None,
+        );
+    client.configure_transport(tls)?;
+    client.set_app_handle(app, notification_session);
     client.set_portal_id(portal_id);
     client.set_water_instances(Some((
         water_tank_instance,
@@ -905,7 +1125,6 @@ async fn connect_mqtt(
         water_valve_instance,
     )));
     client.set_ev_instances(Some((ev_instance, evcharger_instance)));
-    client.set_camera_topic(camera_topic);
     client.connect().map_err(|e| e.to_string())?;
     let mut client_guard = mqtt_client
         .0
@@ -915,16 +1134,27 @@ async fn connect_mqtt(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn connect_gateway(
     url: String,
     access_client_id: String,
     access_client_secret: String,
     api_token: Option<String>,
+    water_tank_instance: Option<u32>,
+    water_pump_instance: Option<u32>,
+    water_valve_instance: Option<u32>,
+    ev_instance: Option<u32>,
+    evcharger_instance: Option<u32>,
+    notification_session: String,
     app: tauri::AppHandle,
     mqtt_client: State<'_, MqttState>,
     gateway_client: State<'_, GatewayState>,
 ) -> Result<(), String> {
+    let notification_session =
+        notification_session::NotificationSession::new(notification_session)?;
+    let url = gateway::validate_base_url(&url)?;
+    gateway::validate_access_credentials(&access_client_id, &access_client_secret)?;
     let lifecycle = app.state::<InverterLifecycle>();
     // Serialize shutdown, startup and slot installation across Tauri command threads.
     let _lifecycle = lifecycle
@@ -957,12 +1187,26 @@ async fn connect_gateway(
             info!("connect_gateway: stopping prior gateway client");
             old.stop();
         }
+        let _ =
+            notification_session::SessionAppHandle::new(app.clone(), notification_session.clone())
+                .emit(
+                    "setpoint-override-update",
+                    Option::<SetpointOverrideStatus>::None,
+                );
         let client = gateway::start_gateway_client(
             app.clone(),
+            notification_session,
             url,
             access_client_id,
             access_client_secret,
             api_token.unwrap_or_default(),
+            gateway::GatewayInstances {
+                water_tank: water_tank_instance,
+                water_pump: water_pump_instance,
+                water_valve: water_valve_instance,
+                ev: ev_instance,
+                evcharger: evcharger_instance,
+            },
         )?;
         *gw = Some(client);
         info!("connect_gateway: gateway client started host={host_for_log}");
@@ -975,22 +1219,23 @@ async fn connect_gateway(
 async fn test_mqtt_connection(
     host: String,
     port: u16,
+    tls: Option<bool>,
     username: Option<String>,
     password: Option<String>,
 ) -> Result<(), String> {
     let user = username.clone();
     let pass = password.clone();
     tokio::task::spawn_blocking(move || {
-        mqtt::test_mqtt_connection(&host, port, user.as_deref(), pass.as_deref())
+        mqtt::test_mqtt_connection(
+            &host,
+            port,
+            user.as_deref(),
+            pass.as_deref(),
+            tls.unwrap_or(false),
+        )
     })
     .await
     .map_err(|e| format!("MQTT probe join error: {e}"))?
-}
-
-#[tauri::command]
-async fn test_ha_connection(url: String, port: Option<u16>, token: String) -> Result<(), String> {
-    let client = ha_api::HaApiClient::new(&url, port, &token).await?;
-    client.test_connection().await
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -999,7 +1244,7 @@ struct GatewayHealthResult {
     mqtt_connected: Option<bool>,
 }
 
-/// Probe remote inverter-gateway `/health` with Cloudflare Access + optional bearer.
+/// Probe remote inverter-gateway `/health` with optional Cloudflare Access and bearer.
 #[tauri::command]
 async fn test_gateway_connection(
     url: String,
@@ -1007,29 +1252,17 @@ async fn test_gateway_connection(
     access_client_secret: String,
     api_token: Option<String>,
 ) -> Result<GatewayHealthResult, String> {
-    let base = url.trim().trim_end_matches('/').to_string();
-    if base.is_empty() {
-        return Err("Gateway URL is required".into());
-    }
-    if access_client_id.trim().is_empty() || access_client_secret.trim().is_empty() {
-        return Err("Cloudflare Access Client ID and Secret are required".into());
-    }
+    let base = gateway::validate_base_url(&url)?;
     let health_url = format!("{}/health", base);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut req = client
-        .get(&health_url)
-        .header("CF-Access-Client-Id", access_client_id.trim())
-        .header("CF-Access-Client-Secret", access_client_secret.trim())
-        .header("User-Agent", "inverter-desktop/gateway-test");
-    if let Some(tok) = api_token {
-        let tok = tok.trim();
-        if !tok.is_empty() {
-            req = req.header("Authorization", format!("Bearer {}", tok));
-        }
-    }
+    let client = gateway::http_client()?;
+    let req = gateway::authenticated_request(
+        client
+            .get(&health_url)
+            .header("User-Agent", "inverter-desktop/gateway-test"),
+        &access_client_id,
+        &access_client_secret,
+        api_token.as_deref().unwrap_or_default(),
+    )?;
     let resp = req
         .send()
         .await
@@ -1058,96 +1291,6 @@ async fn test_gateway_connection(
 }
 
 #[tauri::command]
-async fn get_ha_appliance_states(
-    url: String,
-    port: Option<u16>,
-    token: String,
-) -> Result<Vec<ha_api::HaState>, String> {
-    let client = ha_api::HaApiClient::new(&url, port, &token).await?;
-    // Legacy fallback list for installs without section entity config.
-    // Prefer get_ha_entity_states with configured IDs. Missing entities (404/410)
-    // are killswitched in HaApiClient::get_entities so they are not polled forever.
-    let entity_ids = [
-        // Dishwasher
-        "binary_sensor.dishwasher_running",
-        "sensor.dishwasher_status",
-        "switch.dishwasher",
-        // Appliance states from individual sensors
-        "sensor.dishwasher_duration",
-        "sensor.washer_remaining_time",
-        "sensor.dryer_remaining_time",
-        "sensor.washer_power_estimate",
-        "sensor.dryer_power_estimate",
-        // Washer
-        "binary_sensor.washer_running",
-        "switch.washer",
-        // Dryer
-        "binary_sensor.dryer_running",
-        "switch.dryer",
-    ];
-    client.get_entities(&entity_ids).await
-}
-
-#[tauri::command]
-async fn get_ha_entity_states(
-    url: String,
-    port: Option<u16>,
-    token: String,
-    entity_ids: Vec<String>,
-) -> Result<Vec<ha_api::HaState>, String> {
-    let client = ha_api::HaApiClient::new(&url, port, &token).await?;
-    let ids: Vec<&str> = entity_ids.iter().map(|s| s.as_str()).collect();
-    client.get_entities(&ids).await
-}
-
-#[tauri::command]
-async fn discover_ha_entities(
-    url: String,
-    port: Option<u16>,
-    token: String,
-) -> Result<Vec<DiscoveredEntity>, String> {
-    let client = ha_api::HaApiClient::new(&url, port, &token).await?;
-    let states = client.get_states().await?;
-    let mut result = Vec::new();
-    for ha_state in states {
-        let entity_id = ha_state.entity_id.clone();
-        let domain = entity_id.split('.').next().map(String::from);
-        let friendly_name = if let Some(attrs) = &ha_state.attributes {
-            attrs
-                .get("friendly_name")
-                .and_then(|v| v.as_str())
-                .map(String::from)
-                .unwrap_or_else(|| entity_id.clone())
-        } else {
-            entity_id.clone()
-        };
-        if let Some(domain_str) = domain {
-            if HA_ENTITY_DOMAINS.contains(&domain_str.as_str()) {
-                result.push(DiscoveredEntity {
-                    entity_id,
-                    friendly_name,
-                    domain: domain_str,
-                    state: ha_state.state.clone(),
-                });
-            }
-        }
-    }
-    Ok(result)
-}
-
-#[tauri::command]
-async fn set_cover_position(
-    url: String,
-    port: Option<u16>,
-    token: String,
-    entity_id: String,
-    position: u8,
-) -> Result<(), String> {
-    let client = ha_api::HaApiClient::new(&url, port, &token).await?;
-    client.set_cover_position(&entity_id, position).await
-}
-
-#[tauri::command]
 async fn open_config_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Err(error) = auth::require_session(&app) {
         if let Some(main) = app.get_webview_window("main") {
@@ -1159,25 +1302,34 @@ async fn open_config_window(app: tauri::AppHandle) -> Result<(), String> {
     }
     // Already open? Bring it to front instead of failing on duplicate label.
     // (unminimize/focused are desktop-only APIs)
-    #[cfg(desktop)]
-    if let Some(window) = app.get_webview_window("config") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        return Ok(());
+    #[cfg(mobile)]
+    {
+        app.emit_to("main", "mobile-open-settings", ())
+            .map_err(|e| e.to_string())
     }
-    #[allow(unused_mut)]
-    let mut builder =
-        tauri::WebviewWindowBuilder::new(&app, "config", tauri::WebviewUrl::App("config".into()))
-            .title("Configuration")
-            .inner_size(CONFIG_WINDOW_W, CONFIG_WINDOW_H)
-            .resizable(true);
     #[cfg(desktop)]
-    let builder = builder.focused(true);
-    builder.build().map_err(|e| e.to_string())?;
-    Ok(())
+    {
+        if let Some(window) = app.get_webview_window("config") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            return Ok(());
+        }
+        let builder = tauri::WebviewWindowBuilder::new(
+            &app,
+            "config",
+            tauri::WebviewUrl::App("config".into()),
+        )
+        .title("Configuration")
+        .inner_size(CONFIG_WINDOW_W, CONFIG_WINDOW_H)
+        .resizable(true)
+        .focused(true);
+        builder.build().map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
+#[cfg(desktop)]
 fn percent_encode_query(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 3);
     for b in input.bytes() {
@@ -1191,7 +1343,13 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
-/// Force camera-video to the default size, then stack top-right (see
+#[cfg(desktop)]
+fn is_video_window_label(label: &str) -> bool {
+    plugins::media_windows::is_plugin_video_label(label)
+        || plugins::media_windows::is_plugin_preview_label(label)
+}
+
+/// Force an owned plugin media window to the default size, then stack top-right (see
 /// [`position_camera_video_stacked`]). Call after create so window-state cannot stick.
 #[cfg(desktop)]
 fn apply_camera_video_window_defaults(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
@@ -1205,9 +1363,9 @@ fn apply_camera_video_window_defaults(app: &tauri::AppHandle, window: &tauri::We
 /// Place a camera clip window at the top-right, packing into free slots.
 ///
 /// Layout (physical pixels, same margin as edge inset = `CAMERA_VIDEO_WINDOW_MARGIN`):
-/// Column-major from the top-right of the current (else primary) monitor:
+/// Column-major from the top-right of the current (else primary) monitor's work area:
 /// right column top→bottom, then the next column to the left, and so on.
-/// Only **visible** peer `camera-video*` windows count as occupied — closed or
+/// Only **visible** peer plugin media windows count as occupied — closed or
 /// closing windows that linger in `webview_windows()` are ignored so stacking
 /// resets to `(right_x, top_y)` when none remain, and a gap left by a closed
 /// middle clip can be filled by the next open.
@@ -1227,8 +1385,10 @@ fn position_camera_video_stacked(app: &tauri::AppHandle, window: &tauri::Webview
 
     let scale = monitor.scale_factor();
     let margin = (CAMERA_VIDEO_WINDOW_MARGIN * scale).round() as i32;
-    let screen_pos = *monitor.position();
-    let screen_size = *monitor.size();
+    // Exclude the menu bar/taskbar before assigning slots. Native clamping of
+    // only the first window would otherwise make the next slot overlap it.
+    let screen_pos = monitor.work_area().position;
+    let screen_size = monitor.work_area().size;
     let window_size = window.outer_size().unwrap_or_else(|_| {
         tauri::PhysicalSize::new(
             (CAMERA_VIDEO_WINDOW_W * scale).round() as u32,
@@ -1249,7 +1409,7 @@ fn position_camera_video_stacked(app: &tauri::AppHandle, window: &tauri::Webview
 
     let mut existing: Vec<(i32, i32)> = Vec::new();
     for (label, other) in app.webview_windows() {
-        if label.as_str() == window.label() || !is_camera_video_label(label.as_str()) {
+        if label.as_str() == window.label() || !is_video_window_label(label.as_str()) {
             continue;
         }
         // Closed/closing windows can linger in webview_windows() with their last
@@ -1307,7 +1467,7 @@ fn position_camera_video_stacked(app: &tauri::AppHandle, window: &tauri::Webview
 fn reflow_camera_video_windows(app: &tauri::AppHandle) {
     let mut windows: Vec<(tauri::WebviewWindow, i32, i32)> = Vec::new();
     for (label, win) in app.webview_windows() {
-        if !is_camera_video_label(label.as_str()) {
+        if !is_video_window_label(label.as_str()) {
             continue;
         }
         if !win.is_visible().unwrap_or(false) {
@@ -1337,8 +1497,8 @@ fn reflow_camera_video_windows(app: &tauri::AppHandle) {
 
     let scale = monitor.scale_factor();
     let margin = (CAMERA_VIDEO_WINDOW_MARGIN * scale).round() as i32;
-    let screen_pos = *monitor.position();
-    let screen_size = *monitor.size();
+    let screen_pos = monitor.work_area().position;
+    let screen_size = monitor.work_area().size;
     let window_size = ref_win.outer_size().unwrap_or_else(|_| {
         tauri::PhysicalSize::new(
             (CAMERA_VIDEO_WINDOW_W * scale).round() as u32,
@@ -1388,110 +1548,17 @@ fn reflow_camera_video_windows(app: &tauri::AppHandle) {
 }
 
 #[tauri::command]
-async fn open_camera_video_window(
-    app: tauri::AppHandle,
-    video_url: String,
-    agent_name: Option<String>,
-) -> Result<(), String> {
-    if video_url.trim().is_empty() {
-        return Err("video_url is empty".into());
-    }
-    let name = agent_name
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Camera".to_string());
-    let title = format!("{name} — Camera");
-
-    // Always open a new window — never reuse/swap an already-playing clip.
-    let (route, clip_path) = match download_camera_clip(&app, &video_url).await {
-        Ok(local_path) => {
-            let local = local_path.to_string_lossy().to_string();
-            let is_image = local_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| {
-                    matches!(
-                        e.to_ascii_lowercase().as_str(),
-                        "jpg" | "jpeg" | "png" | "webp" | "img"
-                    )
-                })
-                .unwrap_or(false);
-            let media = if is_image { "image" } else { "video" };
-            let route = format!(
-                "camera-video?localPath={}&name={}&media={}",
-                percent_encode_query(&local),
-                percent_encode_query(&name),
-                media
-            );
-            (route, Some(local_path))
-        }
-        Err(err) => {
-            warn!("Camera clip download failed: {err}");
-            let route = format!(
-                "camera-video?error={}&name={}",
-                percent_encode_query(&err),
-                percent_encode_query(&name)
-            );
-            (route, None)
-        }
-    };
-
-    let label = format!("{CAMERA_VIDEO_LABEL_PREFIX}{}", uuid::Uuid::new_v4());
-
-    #[allow(unused_mut)]
-    let mut builder =
-        tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(route.into()))
-            .title(title)
-            .inner_size(CAMERA_VIDEO_WINDOW_W, CAMERA_VIDEO_WINDOW_H)
-            .resizable(true);
-    // Vue overlay provides the close control; hide the native title bar.
-    // decorations()/focused() are desktop-only (missing on iOS/Android builders).
-    #[cfg(desktop)]
-    let builder = builder.decorations(false).focused(false);
-    // macOS wry defaults to TitleBarStyle::Visible which sets FullSizeContentView;
-    // that can leave traffic lights even with Borderless. Prefer Transparent
-    // (no full-size content view) + hidden title, then re-assert after build.
-    #[cfg(target_os = "macos")]
-    let builder = builder
-        .hidden_title(true)
-        .title_bar_style(tauri::TitleBarStyle::Transparent);
-    let window = builder.build().map_err(|e| e.to_string())?;
-
-    #[cfg(desktop)]
-    {
-        // Re-assert after create: clears any FullSizeContentView left from defaults.
-        let _ = window.set_decorations(false);
-        #[cfg(target_os = "macos")]
-        {
-            let _ = window.set_title_bar_style(tauri::TitleBarStyle::Transparent);
-        }
-        apply_camera_video_window_defaults(&app, &window);
-        let app_for_reflow = app.clone();
-        window.on_window_event(move |event| {
-            if let WindowEvent::Destroyed = event {
-                if let Some(ref path) = clip_path {
-                    remove_camera_clip_file(path);
-                }
-                reflow_camera_video_windows(&app_for_reflow);
-            }
-        });
-    }
-    #[cfg(not(desktop))]
-    {
-        let _ = (window, clip_path);
-    }
-
-    Ok(())
-}
-
-#[tauri::command]
-async fn close_camera_video_window(window: tauri::Window) -> Result<(), String> {
-    window.close().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 async fn close_config_window(window: tauri::Window) -> Result<(), String> {
-    window.close().map_err(|e| e.to_string())
+    #[cfg(mobile)]
+    {
+        window
+            .emit("mobile-close-settings", ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(desktop)]
+    {
+        window.close().map_err(|e| e.to_string())
+    }
 }
 
 // === Auto-start management ===
@@ -1543,8 +1610,6 @@ async fn get_auto_start() -> Result<bool, String> {
     Ok(false)
 }
 
-use std::collections::HashMap;
-
 #[tauri::command]
 async fn send_notification(
     app: tauri::AppHandle,
@@ -1562,115 +1627,324 @@ async fn send_notification(
 }
 
 #[tauri::command]
-fn set_window_hidden(
-    hidden: bool,
-    app: tauri::AppHandle,
-    mqtt_client: State<'_, MqttState>,
-    ha_entity_states: State<'_, HaEntityStates>,
-) {
-    ha_api::WINDOW_HIDDEN.store(hidden, std::sync::atomic::Ordering::Relaxed);
+fn set_window_hidden(hidden: bool, mqtt_client: State<'_, MqttState>) {
+    app_visibility::WINDOW_HIDDEN.store(hidden, std::sync::atomic::Ordering::Relaxed);
     if !hidden {
         if let Ok(guard) = mqtt_client.0.lock() {
             if let Some(ref client) = *guard {
                 client.emit_current_state(true);
             }
         }
-        // Sensors are omitted from live ha-filtered ticks; force a full snapshot
-        // (incl. sensors) whenever the window is shown again.
-        ha_api::force_emit_ha_filtered(&app, &ha_entity_states.0);
     }
-}
-
-#[tauri::command]
-fn get_ha_filtered_data(entity_states: tauri::State<'_, HaEntityStates>) -> ha_api::HaFilteredData {
-    let guard = match entity_states.0.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    ha_api::compute_filtered_data(&guard)
-}
-
-#[tauri::command]
-fn get_ha_connection_status() -> bool {
-    ha_api::connection_status()
 }
 
 #[cfg(desktop)]
 use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
 
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn connect_ha_mqtt(
-    host: String,
-    port: u16,
-    username: Option<String>,
-    password: Option<String>,
-    camera_topic: Option<String>,
-    frigate_base_url: Option<String>,
-    ring_snapshot_url_template: Option<String>,
-    app: tauri::AppHandle,
-    mqtt_client: State<'_, HaMqttState>,
-) -> Result<(), String> {
-    // Drop old client first (stops its background loop)
-    {
-        let mut client_guard = mqtt_client
-            .0
-            .lock()
-            .map_err(|e| format!("Internal error: {}", e))?;
-        if let Some(old) = client_guard.take() {
-            old.stop();
-        }
+#[cfg(desktop)]
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = app.emit("window-shown", ());
     }
-    let mut client = MqttClient::new(
-        host,
-        port,
-        username,
-        password,
-        "inverter-dashboard-desktop-ha".to_string(),
-    );
-    client.set_ha_entity_states(app.state::<HaEntityStates>().0.clone());
-    client.set_app_handle(app.clone());
-    client.set_camera_topic(camera_topic);
-    client.set_frigate_base_url(frigate_base_url);
-    client.set_ring_snapshot_url_template(ring_snapshot_url_template);
-    client.set_status_event("ha-mqtt-connection-status".to_string());
-    client.connect().map_err(|e| e.to_string())?;
-    let mut client_guard = mqtt_client
-        .0
-        .lock()
-        .map_err(|e| format!("Internal error: {}", e))?;
-    *client_guard = Some(client);
+}
+
+#[cfg(desktop)]
+fn tray_menu_event(app: &tauri::AppHandle, id: &str) {
+    match id {
+        "show" => show_main_window(app),
+        "config" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = open_config_window(app).await;
+            });
+        }
+        "quit" => app.exit(0),
+        _ => {}
+    }
+}
+
+#[cfg(desktop)]
+fn tray_click_event(app: &tauri::AppHandle, event: TrayIconEvent) {
+    if let TrayIconEvent::Click {
+        button: MouseButton::Left,
+        ..
+    } = event
+    {
+        show_main_window(app);
+    }
+}
+
+#[cfg(desktop)]
+fn install_app_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
+    // Setup app menu with About, Edit and Window menus
+    let about_item = MenuItem::with_id(app, "about", "About Inverter Desktop", true, None::<&str>)?;
+    let app_submenu = Submenu::with_items(
+        app,
+        "Inverter Desktop",
+        true,
+        &[
+            &about_item,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, Some("Quit"))?,
+        ],
+    )?;
+
+    let edit_submenu = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+
+    let window_submenu = Submenu::with_items(
+        app,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, None)?,
+        ],
+    )?;
+
+    let menu = Menu::with_items(app, &[&app_submenu, &edit_submenu, &window_submenu])?;
+    app.set_menu(menu)?;
     Ok(())
 }
 
-#[tauri::command]
-async fn disconnect_ha_mqtt(mqtt_client: State<'_, HaMqttState>) -> Result<(), String> {
-    let mut client_guard = mqtt_client
-        .0
-        .lock()
-        .map_err(|e| format!("Internal error: {}", e))?;
-    if let Some(old) = client_guard.take() {
-        old.stop();
-    }
+#[cfg(desktop)]
+fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    info!("Building system tray...");
+    let tray_menu = tauri::menu::Menu::with_items(
+        app,
+        &[
+            &tauri::menu::MenuItem::with_id(app, "show", "Show Dashboard", true, None::<&str>)?,
+            &tauri::menu::MenuItem::with_id(app, "config", "Settings...", true, None::<&str>)?,
+            &tauri::menu::PredefinedMenuItem::separator(app)?,
+            &tauri::menu::MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?,
+        ],
+    )?;
+    TrayIconBuilder::with_id("main-tray")
+        .tooltip("Inverter Desktop")
+        .icon({
+            #[cfg(target_os = "macos")]
+            {
+                let (rgba, w, h) = tray_icon::render(None, None);
+                tauri::image::Image::new_owned(rgba, w, h)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let img = image::load_from_memory(include_bytes!("../icons/icon.png"))
+                    .expect("Failed to load tray icon")
+                    .into_rgba8();
+                let (w, h) = img.dimensions();
+                tauri::image::Image::new_owned(img.into_raw(), w, h)
+            }
+        })
+        .menu(&tray_menu)
+        .on_menu_event(|app, event| tray_menu_event(app, event.id.as_ref()))
+        .on_tray_icon_event(|tray, event| tray_click_event(tray.app_handle(), event))
+        .build(app)?;
+    info!("Tray icon built successfully.");
     Ok(())
+}
+
+#[cfg(desktop)]
+fn update_tray_once(
+    app: &tauri::AppHandle,
+    mqtt: &Mutex<Option<MqttClient>>,
+    gateway: &Mutex<Option<GatewayClient>>,
+    low_battery_notified: &mut bool,
+) {
+    let state = {
+        // Same preference as get_state: IGW exclusive mode stops
+        // LAN MQTT, so the menu-bar sparkline must read GatewayState
+        // or solar/grid bars stay blank while the dashboard is live.
+        // Poisoned lock is not a broken client: keep going.
+        let gw = gateway.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ref client) = *gw {
+            Some(client.get_state())
+        } else {
+            drop(gw);
+            let guard = mqtt.lock().unwrap_or_else(|p| p.into_inner());
+            guard.as_ref().map(|c| c.get_state())
+        }
+    };
+    if let Some(s) = state {
+        let solar = s.solar_total.unwrap_or(0.0) / 1000.0;
+        let batt = s.battery_soc.unwrap_or(0.0);
+        let grid_reading = s.gt.map(|v| v / 1000.0);
+        let grid = grid_reading.unwrap_or(0.0);
+        let tip = format!(
+            "PV {:.1}kW  Battery {:.0}%  Grid {:+.1}kW",
+            solar, batt, grid
+        );
+        if let Some(tray) = app.tray_by_id("main-tray") {
+            #[cfg(target_os = "macos")]
+            {
+                let (rgba, w, h) = tray_icon::render(s.solar_total, s.gt);
+                let tauri_img = tauri::image::Image::new_owned(rgba, w, h);
+                let _ = tray.set_title(None::<&str>);
+                if let Err(e) = tray.set_icon(Some(tauri_img)) {
+                    log::warn!("Tray set_icon failed: {e}");
+                }
+            }
+            if let Err(e) = tray.set_tooltip(Some(&tip)) {
+                log::warn!("Tray set_tooltip failed: {e}");
+            }
+        }
+
+        // Check for critical alerts
+        use tauri_plugin_notification::NotificationExt;
+
+        // Low battery alert (< 20%)
+        if batt > 0.0 && batt < 20.0 {
+            if !*low_battery_notified {
+                let _ = app
+                    .notification()
+                    .builder()
+                    .title("Inverter Desktop - Low Battery")
+                    .body(format!("Battery SoC dropped to {:.0}%!", batt))
+                    .show();
+                *low_battery_notified = true;
+            }
+        } else {
+            *low_battery_notified = false;
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn spawn_tray_updates(app: &tauri::AppHandle) {
+    // Background task: update tray icon with live inverter state
+    // macOS: renders custom bar-chart icon + tooltip
+    // Other platforms: updates tooltip text only (no system font dependency)
+    // Also monitors for critical alerts: low battery SoC, grid disconnection
+    let mqtt_for_tray = app.state::<MqttState>().0.clone();
+    let gateway_for_tray = app.state::<GatewayState>().0.clone();
+    let app_for_tray = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(1500));
+        // After sleep/wake, don't fire a burst of catch-up renders.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Track notification state to avoid spam
+        let mut low_battery_notified = false;
+        // One tray update. The loop below catches panics so a single
+        // bad tick can't silently kill the whole tray task.
+        let mut update_tray = || {
+            update_tray_once(
+                &app_for_tray,
+                &mqtt_for_tray,
+                &gateway_for_tray,
+                &mut low_battery_notified,
+            )
+        };
+        loop {
+            interval.tick().await;
+            if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut update_tray))
+            {
+                let msg = p
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| p.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown panic");
+                log::error!("Tray update tick panicked: {msg}");
+            }
+        }
+    });
+}
+
+#[cfg(desktop)]
+fn install_window_events(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    // Close / Minimize → hide (keep app running in menu bar) + notification
+    let window_hide = window.clone();
+    let app_handle_hide = app.clone();
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            let _ = window_hide.hide();
+            let _ = app_handle_hide.emit("window-hidden", ());
+            use tauri_plugin_notification::NotificationExt;
+            let _ = app_handle_hide
+                .notification()
+                .builder()
+                .title("Inverter Desktop")
+                .body("Continuing to work in background, minimized to tray")
+                .show();
+        }
+        WindowEvent::Focused(false) => {
+            // macOS: Accessory mode has no dock icon, so minimize to dock is useless.
+            // Convert minimize to hide-to-tray instead.
+            #[cfg(target_os = "macos")]
+            if let Ok(true) = window_hide.is_minimized() {
+                let _ = window_hide.unminimize();
+                let _ = window_hide.hide();
+                let _ = app_handle_hide.emit("window-hidden", ());
+                use tauri_plugin_notification::NotificationExt;
+                let _ = app_handle_hide
+                    .notification()
+                    .builder()
+                    .title("Inverter Desktop")
+                    .body("Continuing to work in background, minimized to tray")
+                    .show();
+            }
+            let _ = app_handle_hide.emit("window-blurred", ());
+        }
+        WindowEvent::Focused(true) => {
+            let _ = app_handle_hide.emit("window-focused", ());
+        }
+        _ => {}
+    });
+}
+
+#[cfg(desktop)]
+fn install_menu_events(app: &tauri::AppHandle) {
+    // Handle app menu events
+    app.on_menu_event(move |app_handle, event| {
+        if event.id.as_ref() == "about" {
+            // Already open? Bring it to front instead of failing on duplicate label.
+            if let Some(window) = app_handle.get_webview_window("about") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            } else {
+                let _ = tauri::WebviewWindowBuilder::new(
+                    app_handle,
+                    "about",
+                    tauri::WebviewUrl::App("about".into()),
+                )
+                .title("About Inverter Desktop")
+                .inner_size(ABOUT_WINDOW_W, ABOUT_WINDOW_H)
+                .resizable(false)
+                .center()
+                .focused(true)
+                .build();
+            }
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mqtt_state = MqttState(Arc::new(Mutex::new(None)));
-    let ha_mqtt_state = HaMqttState(Arc::new(Mutex::new(None)));
     let gateway_state = GatewayState(Arc::new(Mutex::new(None)));
-
-    let ha_entity_states = HaEntityStates(Arc::new(Mutex::new(HashMap::new())));
 
     let builder = tauri::Builder::default()
         .plugin(
             tauri_plugin_log::Builder::new()
-                // Default TRACE from dependencies (tungstenite) floods the log
-                // file with every HA WS frame and starves the UI thread/disk.
+                // Keep frequent transport diagnostics from saturating the UI and disk.
                 .level(log::LevelFilter::Info)
-                .level_for("tungstenite", log::LevelFilter::Warn)
-                .level_for("tokio_tungstenite", log::LevelFilter::Warn)
                 .build(),
         )
         .plugin(tauri_plugin_opener::init())
@@ -1678,27 +1952,50 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(mqtt_state)
-        .manage(ha_mqtt_state)
         .manage(gateway_state)
-        .manage(InverterLifecycle::default())
-        .manage(ha_entity_states);
+        .manage(InverterLifecycle::default());
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let builder = builder.plugin(mobile_credentials::init());
+
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_fs::init());
 
     #[cfg(desktop)]
     // Camera clip windows are ephemeral (fixed small size, stacked top-right); do not
     // persist/restore them or a prior huge size from .window-state.json will stick.
     let builder = builder.plugin(
         tauri_plugin_window_state::Builder::new()
-            .with_filter(|label| !is_camera_video_label(label))
+            .with_filter(|label| {
+                !is_video_window_label(label) && !plugins::live_view::is_live_window(label)
+            })
             .build(),
     );
+
+    #[cfg(desktop)]
+    let builder = plugins::media_windows::register(builder);
 
     builder
         .invoke_handler(|invoke| {
             tauri::async_runtime::spawn_blocking(move || {
                 let app = invoke.message.webview().app_handle().clone();
+                #[cfg(desktop)]
+                if plugins::live_view::is_live_window(invoke.message.webview().label()) {
+                    invoke
+                        .resolver
+                        .reject("Remote plugin pages cannot invoke application commands");
+                    return true;
+                }
+                #[cfg(desktop)]
+                if plugins::media_windows::media_id_for_label(invoke.message.webview().label())
+                    .is_some()
+                    && !plugins::media_windows::preview_command_allowed(invoke.message.command())
+                {
+                    invoke
+                        .resolver
+                        .reject("Media windows can only access their own media controls");
+                    return true;
+                }
                 if !auth::public_command(invoke.message.command()) {
                     if let Err(error) = auth::require_session(&app) {
                         let _ = app.emit("auth-state-changed", ());
@@ -1706,30 +2003,47 @@ pub fn run() {
                         return true;
                     }
                 }
+                #[cfg(desktop)]
                 let handler: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
+                    tariff_export::export_tariff,
                     release_info::get_release_info,
+                    plugins::bridge::get_plugin_snapshot,
+                    plugins::bridge::plugin_action,
+                    plugins::bridge::get_live_preview_url,
+                    plugins::bridge::reveal_plugin_video_window,
+                    plugins::bridge::close_plugin_video_window,
+                    plugins::bridge::drag_plugin_video_window,
+                    plugins::bridge::get_plugin_manager_snapshot,
+                    plugins::bridge::retry_configured_plugins,
+                    plugins::bridge::get_plugin_settings,
+                    plugins::bridge::get_plugin_settings_choices,
+                    plugins::bridge::save_plugin_settings,
+                    plugins::bridge::get_retained_plugin_data,
+                    plugins::bridge::delete_retained_plugin_data,
+                    plugins::bridge::preview_plugin_package,
+                    plugins::bridge::install_plugin_package,
+                    plugins::bridge::discard_plugin_package,
+                    plugins::bridge::set_plugin_enabled,
+                    plugins::bridge::get_plugin_groups,
+                    plugins::bridge::set_plugin_group_enabled,
+                    plugins::bridge::rollback_plugin_package,
+                    plugins::bridge::uninstall_plugin_package,
+                    plugins::bridge::remove_configured_plugin,
                     get_state,
+                    get_setpoint_override,
+                    set_setpoint_override,
                     disconnect_inverter,
                     perform_action,
                     connect_mqtt,
                     connect_gateway,
                     acknowledge_victron_banner,
-                    connect_ha_mqtt,
-                    disconnect_ha_mqtt,
                     get_config,
                     save_config,
                     backup_config,
                     restore_config,
-                    test_ha_connection,
                     test_mqtt_connection,
                     test_gateway_connection,
-                    get_ha_appliance_states,
-                    get_ha_entity_states,
-                    discover_ha_entities,
-                    set_cover_position,
                     open_config_window,
-                    open_camera_video_window,
-                    close_camera_video_window,
                     close_config_window,
                     set_auto_start,
                     get_auto_start,
@@ -1741,8 +2055,36 @@ pub fn run() {
                     auth::auth_biometric,
                     send_notification,
                     set_window_hidden,
-                    get_ha_filtered_data,
-                    get_ha_connection_status
+                ];
+                #[cfg(mobile)]
+                let handler: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
+                    release_info::get_release_info,
+                    get_state,
+                    get_setpoint_override,
+                    set_setpoint_override,
+                    disconnect_inverter,
+                    perform_action,
+                    connect_mqtt,
+                    connect_gateway,
+                    acknowledge_victron_banner,
+                    get_config,
+                    save_config,
+                    backup_config,
+                    restore_config,
+                    test_mqtt_connection,
+                    test_gateway_connection,
+                    open_config_window,
+                    close_config_window,
+                    set_auto_start,
+                    get_auto_start,
+                    auth::auth_status,
+                    auth::auth_logout,
+                    auth::auth_login,
+                    auth::auth_check,
+                    auth::auth_biometric_available,
+                    auth::auth_biometric,
+                    send_notification,
+                    set_window_hidden,
                 ];
                 let resolver = invoke.resolver.clone();
                 let handled = handler(invoke);
@@ -1754,228 +2096,14 @@ pub fn run() {
             true
         })
         .setup(|app| {
-            // Start background HA polling
-            ha_session::start(app.handle().clone());
+            #[cfg(desktop)]
+            plugins::bridge::install(app.handle());
 
             #[cfg(desktop)]
             {
-                // Setup app menu with About, Edit and Window menus
-                let about_item =
-                    MenuItem::with_id(app, "about", "About Inverter Desktop", true, None::<&str>)?;
-                let app_submenu = Submenu::with_items(
-                    app,
-                    "Inverter Desktop",
-                    true,
-                    &[
-                        &about_item,
-                        &PredefinedMenuItem::separator(app)?,
-                        &PredefinedMenuItem::quit(app, Some("Quit"))?,
-                    ],
-                )?;
-
-                let edit_submenu = Submenu::with_items(
-                    app,
-                    "Edit",
-                    true,
-                    &[
-                        &PredefinedMenuItem::undo(app, None)?,
-                        &PredefinedMenuItem::redo(app, None)?,
-                        &PredefinedMenuItem::separator(app)?,
-                        &PredefinedMenuItem::cut(app, None)?,
-                        &PredefinedMenuItem::copy(app, None)?,
-                        &PredefinedMenuItem::paste(app, None)?,
-                        &PredefinedMenuItem::select_all(app, None)?,
-                    ],
-                )?;
-
-                let window_submenu = Submenu::with_items(
-                    app,
-                    "Window",
-                    true,
-                    &[
-                        &PredefinedMenuItem::minimize(app, None)?,
-                        &PredefinedMenuItem::separator(app)?,
-                        &PredefinedMenuItem::close_window(app, None)?,
-                    ],
-                )?;
-
-                let menu = Menu::with_items(app, &[&app_submenu, &edit_submenu, &window_submenu])?;
-                app.set_menu(menu)?;
-
-                // Setup system tray with configuration menu
-                info!("Building system tray...");
-                TrayIconBuilder::with_id("main-tray")
-                    .tooltip("Inverter Desktop")
-                    .icon({
-                        #[cfg(target_os = "macos")]
-                        {
-                            let (rgba, w, h) = tray_icon::render(None, None);
-                            tauri::image::Image::new_owned(rgba, w, h)
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            let img = image::load_from_memory(include_bytes!("../icons/icon.png"))
-                                .expect("Failed to load tray icon")
-                                .into_rgba8();
-                            let (w, h) = img.dimensions();
-                            tauri::image::Image::new_owned(img.into_raw(), w, h)
-                        }
-                    })
-                    .menu(&tauri::menu::Menu::with_items(
-                        app,
-                        &[
-                            &tauri::menu::MenuItem::with_id(
-                                app,
-                                "show",
-                                "Show Dashboard",
-                                true,
-                                None::<&str>,
-                            )?,
-                            &tauri::menu::MenuItem::with_id(
-                                app,
-                                "config",
-                                "Settings...",
-                                true,
-                                None::<&str>,
-                            )?,
-                            &tauri::menu::PredefinedMenuItem::separator(app)?,
-                            &tauri::menu::MenuItem::with_id(
-                                app,
-                                "quit",
-                                "Quit",
-                                true,
-                                None::<&str>,
-                            )?,
-                        ],
-                    )?)
-                    .on_menu_event(|app, event| match event.id.as_ref() {
-                        "show" => {
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.unminimize();
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                                let _ = app.emit("window-shown", ());
-                            }
-                        }
-                        "config" => {
-                            let app = app.clone();
-                            tauri::async_runtime::spawn(async move {
-                                let _ = open_config_window(app).await;
-                            });
-                        }
-                        "quit" => {
-                            app.exit(0);
-                        }
-                        _ => {}
-                    })
-                    .on_tray_icon_event(|tray, event| {
-                        if let TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            ..
-                        } = event
-                        {
-                            let app = tray.app_handle();
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.unminimize();
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                                let _ = app.emit("window-shown", ());
-                            }
-                        }
-                    })
-                    .build(app)?;
-                info!("Tray icon built successfully.");
-
-                // Background task: update tray icon with live inverter state
-                // macOS: renders custom bar-chart icon + tooltip
-                // Other platforms: updates tooltip text only (no system font dependency)
-                // Also monitors for critical alerts: low battery SoC, grid disconnection
-                {
-                    let mqtt_for_tray = app.state::<MqttState>().0.clone();
-                    let gateway_for_tray = app.state::<GatewayState>().0.clone();
-                    let app_for_tray = app.handle().clone();
-                    tauri::async_runtime::spawn(async move {
-                        let mut interval = tokio::time::interval(Duration::from_millis(1500));
-                        // After sleep/wake, don't fire a burst of catch-up renders.
-                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        // Track notification state to avoid spam
-                        let mut low_battery_notified = false;
-                        // One tray update. The loop below catches panics so a single
-                        // bad tick can't silently kill the whole tray task.
-                        let mut update_tray = || {
-                            let state = {
-                                // Same preference as get_state: IGW exclusive mode stops
-                                // LAN MQTT, so the menu-bar sparkline must read GatewayState
-                                // or solar/grid bars stay blank while the dashboard is live.
-                                // Poisoned lock is not a broken client: keep going.
-                                let gw = gateway_for_tray.lock().unwrap_or_else(|p| p.into_inner());
-                                if let Some(ref client) = *gw {
-                                    Some(client.get_state())
-                                } else {
-                                    drop(gw);
-                                    let guard =
-                                        mqtt_for_tray.lock().unwrap_or_else(|p| p.into_inner());
-                                    guard.as_ref().map(|c| c.get_state())
-                                }
-                            };
-                            if let Some(s) = state {
-                                let solar = s.solar_total.unwrap_or(0.0) / 1000.0;
-                                let batt = s.battery_soc.unwrap_or(0.0);
-                                let grid_reading = s.gt.map(|v| v / 1000.0);
-                                let grid = grid_reading.unwrap_or(0.0);
-                                let tip = format!(
-                                    "PV {:.1}kW  Battery {:.0}%  Grid {:+.1}kW",
-                                    solar, batt, grid
-                                );
-                                if let Some(tray) = app_for_tray.tray_by_id("main-tray") {
-                                    #[cfg(target_os = "macos")]
-                                    {
-                                        let (rgba, w, h) = tray_icon::render(s.solar_total, s.gt);
-                                        let tauri_img = tauri::image::Image::new_owned(rgba, w, h);
-                                        let _ = tray.set_title(None::<&str>);
-                                        if let Err(e) = tray.set_icon(Some(tauri_img)) {
-                                            log::warn!("Tray set_icon failed: {e}");
-                                        }
-                                    }
-                                    if let Err(e) = tray.set_tooltip(Some(&tip)) {
-                                        log::warn!("Tray set_tooltip failed: {e}");
-                                    }
-                                }
-
-                                // Check for critical alerts
-                                use tauri_plugin_notification::NotificationExt;
-
-                                // Low battery alert (< 20%)
-                                if batt > 0.0 && batt < 20.0 {
-                                    if !low_battery_notified {
-                                        let _ = app_for_tray
-                                            .notification()
-                                            .builder()
-                                            .title("Inverter Desktop - Low Battery")
-                                            .body(format!("Battery SoC dropped to {:.0}%!", batt))
-                                            .show();
-                                        low_battery_notified = true;
-                                    }
-                                } else {
-                                    low_battery_notified = false;
-                                }
-                            }
-                        };
-                        loop {
-                            interval.tick().await;
-                            if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                &mut update_tray,
-                            )) {
-                                let msg = p
-                                    .downcast_ref::<String>()
-                                    .map(String::as_str)
-                                    .or_else(|| p.downcast_ref::<&str>().copied())
-                                    .unwrap_or("unknown panic");
-                                log::error!("Tray update tick panicked: {msg}");
-                            }
-                        }
-                    });
-                }
+                install_app_menu(app.handle())?;
+                build_tray(app.handle())?;
+                spawn_tray_updates(app.handle());
             }
 
             // Connection is owned by the frontend (`connectMqtt` /
@@ -1987,47 +2115,7 @@ pub fn run() {
             let window = app.get_webview_window("main").unwrap();
 
             #[cfg(desktop)]
-            {
-                // Close / Minimize → hide (keep app running in menu bar) + notification
-                let window_hide = window.clone();
-                let app_handle_hide = app.handle().clone();
-                window.on_window_event(move |event| match event {
-                    WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        let _ = window_hide.hide();
-                        let _ = app_handle_hide.emit("window-hidden", ());
-                        use tauri_plugin_notification::NotificationExt;
-                        let _ = app_handle_hide
-                            .notification()
-                            .builder()
-                            .title("Inverter Desktop")
-                            .body("Continuing to work in background, minimized to tray")
-                            .show();
-                    }
-                    WindowEvent::Focused(false) => {
-                        // macOS: Accessory mode has no dock icon, so minimize to dock is useless.
-                        // Convert minimize to hide-to-tray instead.
-                        #[cfg(target_os = "macos")]
-                        if let Ok(true) = window_hide.is_minimized() {
-                            let _ = window_hide.unminimize();
-                            let _ = window_hide.hide();
-                            let _ = app_handle_hide.emit("window-hidden", ());
-                            use tauri_plugin_notification::NotificationExt;
-                            let _ = app_handle_hide
-                                .notification()
-                                .builder()
-                                .title("Inverter Desktop")
-                                .body("Continuing to work in background, minimized to tray")
-                                .show();
-                        }
-                        let _ = app_handle_hide.emit("window-blurred", ());
-                    }
-                    WindowEvent::Focused(true) => {
-                        let _ = app_handle_hide.emit("window-focused", ());
-                    }
-                    _ => {}
-                });
-            }
+            install_window_events(app.handle(), &window);
 
             window.show().unwrap();
 
@@ -2039,112 +2127,192 @@ pub fn run() {
             }
 
             #[cfg(desktop)]
-            {
-                // Handle app menu events
-                app.on_menu_event(move |app_handle, event| {
-                    if event.id.as_ref() == "about" {
-                        // Already open? Bring it to front instead of failing on duplicate label.
-                        if let Some(window) = app_handle.get_webview_window("about") {
-                            let _ = window.unminimize();
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        } else {
-                            let _ = tauri::WebviewWindowBuilder::new(
-                                app_handle,
-                                "about",
-                                tauri::WebviewUrl::App("about".into()),
-                            )
-                            .title("About Inverter Desktop")
-                            .inner_size(ABOUT_WINDOW_W, ABOUT_WINDOW_H)
-                            .resizable(false)
-                            .center()
-                            .focused(true)
-                            .build();
-                        }
-                    }
-                });
-            }
+            install_menu_events(app.handle());
 
             info!("Setup block completed successfully.");
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, _event| {
+            #[cfg(desktop)]
+            plugins::bridge::on_run_event(_app, _event);
+        });
 }
 
 #[cfg(test)]
-mod perform_action_tests {
+mod dashboard_control_config_tests {
     use super::*;
+    use serde_json::json;
 
-    fn client_with_flags(flags: impl IntoIterator<Item = (&'static str, bool)>) -> MqttClient {
-        let c = MqttClient::new("localhost".into(), 1883, None, None, "test".into());
-        {
-            let mut st = c.state.lock().unwrap();
-            st.booleans = Some(flags.into_iter().map(|(k, v)| (k.into(), v)).collect());
+    #[test]
+    fn new_installation_visibility_defaults_differ_from_legacy_null_values() {
+        let keys = [
+            "show_batteries",
+            "show_solar_production",
+            "show_active_loads",
+            "show_daily_stats",
+            "show_ev",
+            "show_home_section",
+            "show_header_toggles",
+        ];
+        let defaults = serde_json::to_value(FullConfig::default()).unwrap();
+        for key in keys {
+            assert_eq!(
+                defaults[key],
+                matches!(key, "show_batteries" | "show_solar_production" | "show_ev")
+            );
+            for legacy in [serde_json::Value::Null, json!(false), json!(true)] {
+                let mut saved = defaults.clone();
+                saved[key] = legacy.clone();
+                let decoded: FullConfig = serde_json::from_value(saved).unwrap();
+                assert_eq!(
+                    serde_json::to_value(decoded).unwrap()[key],
+                    legacy != json!(false)
+                );
+            }
+            let mut saved = defaults.clone();
+            saved.as_object_mut().unwrap().remove(key);
+            let decoded: FullConfig = serde_json::from_value(saved).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap()[key], true);
         }
-        c
+    }
+
+    fn roundtrip_controls(state_key: Option<&str>) -> serde_json::Value {
+        let mut config = serde_json::to_value(FullConfig::default()).unwrap();
+        let mut header =
+            json!({"id": "custom_header", "label": "Custom", "entity": "switch.custom"});
+        let mut home = json!({
+            "id": "custom_home", "label": "Home", "entity": "switch.home",
+            "domain": "switch", "enabled": true
+        });
+        if let Some(key) = state_key {
+            header["state_key"] = json!(key);
+            home["state_key"] = json!(key);
+        }
+        config["header_toggles_config"] = json!([header]);
+        config["ha_entities"] = json!([home]);
+
+        // Same typed boundary used by save_config/load_config: unknown fields
+        // would silently disappear here and change which MQTT flag a UI uses.
+        let decoded: FullConfig = serde_json::from_value(config.clone()).unwrap();
+        let saved = serde_json::to_value(decoded).unwrap();
+        assert_eq!(
+            saved["header_toggles_config"],
+            config["header_toggles_config"]
+        );
+        assert_eq!(saved["ha_entities"], config["ha_entities"]);
+        saved
     }
 
     #[test]
-    fn stamp_toggle_adds_state_for_inverter_control_flag() {
-        let client = client_with_flags([("only_charging", true)]);
-        let mut payload = serde_json::json!({"entity": "only_charging"});
-        stamp_toggle_state(&mut payload, &client, "toggle");
-        assert_eq!(payload.get("state").and_then(|v| v.as_str()), Some("off"));
+    fn core_actions_reject_external_targets_without_echoing_them() {
+        for key in inverter_control::FLAG_KEYS {
+            assert!(validate_core_action_target(&serde_json::json!({"entity":key})).is_ok());
+            assert!(validate_core_action_target(
+                &serde_json::json!({"entity":format!("input_boolean.{key}")})
+            )
+            .is_ok());
+        }
+        for entity in [
+            serde_json::json!("light.private_room"),
+            serde_json::json!("switch.only_charging"),
+            serde_json::Value::Null,
+            serde_json::json!(["only_charging"]),
+        ] {
+            let error =
+                validate_core_action_target(&serde_json::json!({"entity":entity})).unwrap_err();
+            assert_eq!(error, "This device control requires an installed plugin");
+        }
+        assert!(validate_core_action_target(&serde_json::json!({"value":true})).is_ok());
     }
 
     #[test]
-    fn stamp_toggle_removes_flag_when_off() {
-        let client = client_with_flags([("house_support", false)]);
-        let mut payload = serde_json::json!({"entity": "house_support"});
-        stamp_toggle_state(&mut payload, &client, "toggle");
-        assert_eq!(payload.get("state").and_then(|v| v.as_str()), Some("on"));
+    fn legacy_camera_live_mappings_survive_core_configuration_roundtrip() {
+        let mut value = serde_json::to_value(FullConfig::default()).unwrap();
+        value["camera_live_urls"] = serde_json::json!({"front":"https://private.invalid/live"});
+        let config: FullConfig = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(config).unwrap()["camera_live_urls"],
+            value["camera_live_urls"]
+        );
     }
 
     #[test]
-    fn stamp_toggle_handles_input_boolean_prefix() {
-        let client = client_with_flags([("no_feed", false)]);
-        let mut payload = serde_json::json!({"entity": "input_boolean.no_feed"});
-        stamp_toggle_state(&mut payload, &client, "toggle");
-        assert_eq!(payload.get("state").and_then(|v| v.as_str()), Some("on"));
+    fn core_reads_and_resets_retain_private_camera_maps_without_exposing_or_retargeting_them() {
+        let mut stored = FullConfig::default();
+        stored.camera_live_urls.insert(
+            "front".into(),
+            "https://private.invalid/live?token=private-value".into(),
+        );
+        let mut public = public_core_config(stored.clone());
+        let encoded = serde_json::to_string(&public).unwrap();
+        assert!(!encoded.contains("private-value"));
+        assert!(!encoded.contains("camera_live_urls"));
+        public.mqtt_host = "edited-core-host".into();
+        preserve_private_camera_config(&mut public, &stored).unwrap();
+        assert_eq!(public.camera_live_urls, stored.camera_live_urls);
+        let mut reset = FullConfig::default();
+        preserve_private_camera_config(&mut reset, &stored).unwrap();
+        assert_eq!(reset.camera_live_urls, stored.camera_live_urls);
+        let mut forged = public_core_config(stored.clone());
+        forged
+            .camera_live_urls
+            .insert("front".into(), "https://different.invalid".into());
+        let error = preserve_private_camera_config(&mut forged, &stored).unwrap_err();
+        assert_eq!(
+            error,
+            "Private camera mappings cannot be changed through core settings"
+        );
+        assert!(stored.camera_live_urls["front"].contains("private-value"));
     }
 
     #[test]
-    fn stamp_toggle_ignores_non_toggle_actions() {
-        let client = client_with_flags([("only_charging", true)]);
-        let mut payload = serde_json::json!({"entity": "only_charging"});
-        stamp_toggle_state(&mut payload, &client, "press");
-        assert!(payload.get("state").is_none());
+    fn legacy_desktop_settings_survive_core_config_roundtrip() {
+        // Mobile excludes integration implementations, but encrypted settings
+        // remain portable. Saving a core setting must not erase dormant data.
+        let mut saved = serde_json::to_value(FullConfig::default()).unwrap();
+        let legacy = json!({
+            "ha_url": "https://ha.example.invalid",
+            "ha_longlived_token": "test-only-token",
+            "ha_use_direct_api": true,
+            "mqtt_ha_host": "camera-broker.example.invalid",
+            "mqtt_ha_port": 1884,
+            "camera_enabled": true,
+            "camera_topic": "frigate/events",
+            "frigate_base_url": "https://clips.example.invalid",
+            "ring_snapshot_url_template": "https://clips.example.invalid/{device_id}.jpg",
+            "ha_appliance_entities": {"washer": "sensor.washer"},
+            "ha_entities": [{"id": "guest", "label": "Guest", "entity": "switch.guest", "domain": "switch", "enabled": true}],
+            "header_toggles_config": [{"id": "feed", "label": "No feed", "entity": "input_boolean.no_feed", "state_key": "no_feed"}]
+        });
+        for (key, value) in legacy.as_object().unwrap() {
+            saved[key] = value.clone();
+        }
+        let mut config: FullConfig = serde_json::from_value(saved).unwrap();
+        config.mqtt_host = "new-cerbo".into();
+        let updated = serde_json::to_value(config).unwrap();
+        assert_eq!(updated["mqtt_host"], "new-cerbo");
+        for (key, value) in legacy.as_object().unwrap() {
+            assert_eq!(&updated[key], value, "legacy key {key} was changed");
+        }
     }
 
     #[test]
-    fn stamp_toggle_ignores_non_flag_entities() {
-        let client = client_with_flags([("only_charging", true)]);
-        let mut payload = serde_json::json!({"entity": "switch.garage"});
-        stamp_toggle_state(&mut payload, &client, "toggle");
-        assert!(payload.get("state").is_none());
+    fn saved_header_and_home_controls_preserve_their_state_key() {
+        let saved = roundtrip_controls(Some("custom_status"));
+        assert_eq!(
+            saved["header_toggles_config"][0]["state_key"],
+            "custom_status"
+        );
+        assert_eq!(saved["ha_entities"][0]["state_key"], "custom_status");
     }
 
     #[test]
-    fn stamp_toggle_defaults_to_on_when_unknown() {
-        let client = MqttClient::new("localhost".into(), 1883, None, None, "test".into());
-        let mut payload = serde_json::json!({"entity": "only_charging"});
-        stamp_toggle_state(&mut payload, &client, "toggle");
-        assert_eq!(payload.get("state").and_then(|v| v.as_str()), Some("on"));
-    }
-
-    #[test]
-    fn is_inverter_control_flag_accepts_bare_key() {
-        assert!(is_inverter_control_flag("only_charging"));
-        assert!(is_inverter_control_flag("no_feed"));
-        assert!(!is_inverter_control_flag("switch.garage"));
-    }
-
-    #[test]
-    fn is_inverter_control_flag_accepts_input_boolean_prefix() {
-        assert!(is_inverter_control_flag("input_boolean.only_charging"));
-        assert!(is_inverter_control_flag("input_boolean.house_support"));
-        assert!(!is_inverter_control_flag("input_boolean.garage"));
+    fn legacy_controls_without_state_key_keep_their_shape() {
+        let saved = roundtrip_controls(None);
+        assert!(saved["header_toggles_config"][0].get("state_key").is_none());
+        assert!(saved["ha_entities"][0].get("state_key").is_none());
     }
 }
 
@@ -2271,5 +2439,139 @@ mod inverter_disconnect_tests {
         assert!(mqtt.0.lock().unwrap().is_none());
         assert!(gateway.0.lock().unwrap().is_none());
         stop_inverter_clients(&mqtt, &gateway, &InverterLifecycle::default()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod inverter_action_routing_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn mqtt_slot() -> MqttState {
+        MqttState(Arc::new(Mutex::new(Some(MqttClient::new(
+            "localhost".into(),
+            1883,
+            None,
+            None,
+            "route-test".into(),
+        )))))
+    }
+
+    #[tokio::test]
+    async fn gateway_slot_routes_header_actions_without_a_mqtt_client() {
+        let gateway = GatewayState(Arc::new(Mutex::new(Some(gateway::idle_test_client()))));
+        let mqtt = MqttState(Arc::new(Mutex::new(None)));
+        // The idle fixture deliberately has no URL; reaching its HTTPS validation
+        // proves routing without dispatching a request or touching real devices.
+        for (action, body) in [
+            ("dry_run", json!({"value":true})),
+            ("ess_mode", json!({})),
+            ("toggle", json!({"entity":"only_charging","state":"on"})),
+        ] {
+            let error = perform_inverter_action(action, body, &mqtt, &gateway)
+                .await
+                .unwrap_err();
+            assert_eq!(error, "Gateway URL is required");
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_failure_does_not_fall_back_to_present_mqtt_slot() {
+        let gateway = GatewayState(Arc::new(Mutex::new(Some(gateway::idle_test_client()))));
+        let error = perform_inverter_action("ess_mode", json!({}), &mqtt_slot(), &gateway)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Gateway URL is required");
+    }
+
+    #[tokio::test]
+    async fn mqtt_selection_preserves_its_command_path_and_disconnected_error() {
+        let gateway = GatewayState(Arc::new(Mutex::new(None)));
+        let error =
+            perform_inverter_action("dry_run", json!({"value":false}), &mqtt_slot(), &gateway)
+                .await
+                .unwrap_err();
+        // Existing MQTT client exists but its broker slot has not connected.
+        assert_eq!(error, "MQTT client not connected");
+        let absent = MqttState(Arc::new(Mutex::new(None)));
+        assert_eq!(
+            perform_inverter_action("ess_mode", json!({}), &absent, &gateway)
+                .await
+                .unwrap_err(),
+            "Neither MQTT nor IGW is connected"
+        );
+    }
+
+    #[test]
+    fn override_getters_reject_absent_or_unbound_mqtt_and_wrong_gateway_sessions() {
+        let absent = MqttState(Arc::new(Mutex::new(None)));
+        assert!(mqtt_override_for_session(&absent, "old").is_err());
+        let mqtt = mqtt_slot();
+        assert!(mqtt_override_for_session(&mqtt, "old").is_err());
+        let gateway = GatewayState(Arc::new(Mutex::new(Some(gateway::idle_test_client()))));
+        assert!(override_gateway(&gateway, "old").is_err());
+        let (_, session) = override_gateway(&gateway, "test-gateway").unwrap().unwrap();
+        assert_eq!(
+            session
+                .override_payload(Option::<SetpointOverrideStatus>::None)
+                .unwrap(),
+            json!({"notification_session":"test-gateway","status":null})
+        );
+        gateway.0.lock().unwrap().as_ref().unwrap().stop();
+        assert!(override_gateway(&gateway, "test-gateway").is_err());
+    }
+
+    #[test]
+    fn mqtt_override_acknowledgement_requires_request_and_value_including_stop() {
+        for value in [Some(-500), Some(i32::MIN), Some(i32::MAX), None] {
+            let mut status = SetpointOverrideStatus {
+                value,
+                request_id: Some("current".into()),
+                last_error: None,
+            };
+            assert!(override_acknowledgement_matches(&status, "current", value).unwrap());
+            assert!(!override_acknowledgement_matches(&status, "old", value).unwrap());
+            let different = if value.is_some() { None } else { Some(100) };
+            assert!(
+                override_acknowledgement_matches(&status, "current", different)
+                    .unwrap_err()
+                    .contains("different override value")
+            );
+            status.last_error = Some("Controller rejected value".into());
+            assert_eq!(
+                override_acknowledgement_matches(&status, "current", value).unwrap_err(),
+                "Controller rejected value"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_post_dispatch_acknowledgement_reports_uncertainty_not_cancellation() {
+        let absent = MqttState(Arc::new(Mutex::new(None)));
+        let error = mqtt_override_acknowledgement(&absent, "original", "sent-request", Some(100))
+            .unwrap_err();
+        assert!(error.contains("request was sent"));
+        assert!(error.contains("acknowledgement was not observed"));
+        assert!(error.contains("result is uncertain"));
+        assert!(!error.contains("cancelled"));
+        assert!(!error.contains("rejected"));
+    }
+
+    #[test]
+    fn gateway_selection_receives_the_same_explicit_instances_as_mqtt() {
+        let config = FullConfig {
+            water_tank_instance: Some(21),
+            water_pump_instance: Some(7),
+            water_valve_instance: Some(9),
+            ev_instance: Some(22),
+            evcharger_instance: Some(40),
+            ..FullConfig::default()
+        };
+        let instances = configured_gateway_instances(&config);
+        assert_eq!(instances.water_tank, Some(21));
+        assert_eq!(instances.water_pump, Some(7));
+        assert_eq!(instances.water_valve, Some(9));
+        assert_eq!(instances.ev, Some(22));
+        assert_eq!(instances.evcharger, Some(40));
     }
 }

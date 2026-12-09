@@ -30,6 +30,7 @@
           <UiButton
             class="flex-1"
             toggle
+            v-if="featureSetupAvailable"
             :active="activeTab === 'advanced'"
             @click="activeTab = 'advanced'"
           >
@@ -109,13 +110,19 @@
                 />
               </div>
             </div>
+            <label class="flex items-center gap-2 text-[12px]">
+              <input id="setup_mqtt_tls" v-model="config.mqtt_tls" type="checkbox" />
+              TLS encrypted connection
+            </label>
+            <p class="text-[11px] text-muted">TLS is required when using a username or password.</p>
           </div>
 
           <div v-else class="flex flex-col gap-3">
             <header class="border-b border-black/[0.06] dark:border-white/[0.07] pb-2">
               <h3 class="classic-section-title">Remote IGW</h3>
               <p class="text-[10px] text-muted mt-1">
-                Cloudflare Access + inverter-gateway (HTTPS).
+                Connect directly over HTTPS, or through Cloudflare Access when it protects your
+                gateway URL.
               </p>
             </header>
             <div class="flex flex-col gap-3 p-3 classic-inset !rounded-lg !p-3">
@@ -129,10 +136,13 @@
                   placeholder="https://victron.example.com"
                   autocomplete="off"
                 />
+                <p class="text-[10px] text-muted px-1">
+                  Use a local or public HTTPS URL with a certificate trusted by your system.
+                </p>
               </div>
               <div class="flex flex-col gap-1">
                 <label for="setup_gateway_access_client_id" class="classic-label px-1"
-                  >CF Access Client ID</label
+                  >Cloudflare Access Client ID (optional)</label
                 >
                 <input
                   id="setup_gateway_access_client_id"
@@ -145,7 +155,7 @@
               </div>
               <div class="flex flex-col gap-1">
                 <label for="setup_gateway_access_client_secret" class="classic-label px-1"
-                  >CF Access Client Secret</label
+                  >Cloudflare Access Client Secret (optional)</label
                 >
                 <input
                   id="setup_gateway_access_client_secret"
@@ -155,6 +165,9 @@
                   placeholder="Service token secret"
                   autocomplete="new-password"
                 />
+                <p class="text-[10px] text-muted px-1">
+                  Leave both Access fields blank for a direct HTTPS gateway, or supply both.
+                </p>
               </div>
               <div class="flex flex-col gap-1">
                 <label for="setup_gateway_api_token" class="classic-label px-1"
@@ -168,6 +181,9 @@
                   placeholder="GATEWAY_API_TOKEN"
                   autocomplete="new-password"
                 />
+                <p class="text-[10px] text-muted px-1">
+                  Enter the API token configured on your gateway.
+                </p>
               </div>
               <div class="flex items-center gap-2 pt-1">
                 <UiButton class="flex-1" :loading="testingGateway" @click="testGatewayConnection">
@@ -185,116 +201,18 @@
           </div>
         </div>
 
-        <!-- Advanced: optional HA -->
-        <div v-else class="flex flex-col gap-4">
-          <header class="border-b border-black/[0.06] dark:border-white/[0.07] pb-2">
-            <h3 class="classic-section-title">Home Assistant</h3>
-            <p class="text-[10px] text-muted mt-1">Optional — home devices, laundry, covers.</p>
-          </header>
-
-          <div class="flex flex-col gap-3 p-3 classic-inset !rounded-lg !p-3">
-            <div class="flex flex-col gap-1">
-              <label for="setup_ha_url" class="classic-label px-1">URL / IP</label>
-              <input
-                id="setup_ha_url"
-                v-model="config.ha_url"
-                type="text"
-                class="classic-input w-full"
-                placeholder="http://homeassistant.local"
-                autocomplete="off"
-              />
-            </div>
-            <div class="grid grid-cols-2 gap-3">
-              <div class="flex flex-col gap-1">
-                <label for="setup_ha_port" class="classic-label px-1">Port</label>
-                <input
-                  id="setup_ha_port"
-                  v-model.number="config.ha_port"
-                  type="number"
-                  class="classic-input w-full"
-                  placeholder="8123"
-                />
-              </div>
-              <div class="flex flex-col gap-1">
-                <label for="setup_ha_token" class="classic-label px-1">Long-lived Token</label>
-                <input
-                  id="setup_ha_token"
-                  v-model="config.ha_longlived_token"
-                  type="password"
-                  class="classic-input w-full"
-                  placeholder="Token"
-                  autocomplete="new-password"
-                />
-              </div>
-            </div>
-            <div class="flex items-center gap-2 pt-1">
-              <UiButton class="flex-1" :loading="testingHa" @click="testHaConnection">
-                Test HA connection
-              </UiButton>
-            </div>
-            <p
-              v-if="haTestResult"
-              class="text-[11px] px-1"
-              :class="haTestSuccess ? 'text-generation' : 'text-consumption'"
-            >
-              {{ haTestResult }}
-            </p>
-          </div>
-
-          <header class="border-b border-black/[0.06] dark:border-white/[0.07] pb-2 mt-1">
-            <h3 class="classic-section-title">HA MQTT</h3>
-            <p class="text-[10px] text-muted mt-1">Optional broker for camera / HA events.</p>
-          </header>
-          <div class="grid grid-cols-2 gap-3">
-            <div class="flex flex-col gap-1">
-              <label for="setup_mqtt_ha_host" class="classic-label px-1">Host</label>
-              <input
-                id="setup_mqtt_ha_host"
-                v-model="config.mqtt_ha_host"
-                type="text"
-                class="classic-input w-full"
-                autocomplete="off"
-              />
-            </div>
-            <div class="flex flex-col gap-1">
-              <label for="setup_mqtt_ha_port" class="classic-label px-1">Port</label>
-              <input
-                id="setup_mqtt_ha_port"
-                v-model.number="config.mqtt_ha_port"
-                type="number"
-                class="classic-input w-full"
-              />
-            </div>
-            <div class="flex flex-col gap-1">
-              <label for="setup_mqtt_ha_login" class="classic-label px-1">Username</label>
-              <input
-                id="setup_mqtt_ha_login"
-                v-model="config.mqtt_ha_login"
-                type="text"
-                class="classic-input w-full"
-                placeholder="Optional"
-                autocomplete="off"
-              />
-            </div>
-            <div class="flex flex-col gap-1">
-              <label for="setup_mqtt_ha_password" class="classic-label px-1">Password</label>
-              <input
-                id="setup_mqtt_ha_password"
-                v-model="config.mqtt_ha_password"
-                type="password"
-                class="classic-input w-full"
-                placeholder="Optional"
-                autocomplete="new-password"
-              />
-            </div>
-          </div>
-        </div>
+        <FeatureSetup v-else v-model:config="featureConfig" />
+        <p class="mt-4 text-[12px]">
+          Electricity prices come from inverter-control. After connecting, open Electricity tariff
+          in Settings to configure the shared plan.
+        </p>
       </div>
 
       <div
         class="px-5 py-4 border-t border-black/[0.06] dark:border-white/[0.07] flex flex-col gap-2"
       >
         <p v-if="error" class="text-[11px] text-consumption text-center">{{ error }}</p>
+        <PrivacyLink class="text-[12px]" />
         <UiButton variant="primary" size="lg" class="w-full" :loading="saving" @click="handleSave">
           Save &amp; Continue
         </UiButton>
@@ -304,13 +222,16 @@
 </template>
 
 <script setup lang="ts">
+import { FeatureSetup, featureSetupAvailable, prepareFeatureConfig } from '@features'
 import { Settings } from '@lucide/vue'
 import { invoke } from '@tauri-apps/api/core'
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import type { AppConfig } from '../config'
 import { defaultConfig } from '../config'
+import { gatewayConfigError } from '../connectionPolicy'
 import { logger } from '../logger'
 import UiButton from './UiButton.vue'
+import PrivacyLink from './PrivacyLink.vue'
 
 const emit = defineEmits<{
   complete: [config: AppConfig]
@@ -319,14 +240,17 @@ const emit = defineEmits<{
 const activeTab = ref<'main' | 'advanced'>('main')
 const connectionMode = ref<'mqtt' | 'igw'>('mqtt')
 const config = reactive<AppConfig>({ ...defaultConfig })
+const featureConfig = computed({
+  get: () => config,
+  set: (updated: AppConfig) => {
+    Object.assign(config, updated)
+  },
+})
 const saving = ref(false)
 const error = ref('')
 const testingGateway = ref(false)
 const gatewayTestResult = ref('')
 const gatewayTestSuccess = ref(false)
-const testingHa = ref(false)
-const haTestResult = ref('')
-const haTestSuccess = ref(false)
 
 function selectMqttMode() {
   connectionMode.value = 'mqtt'
@@ -342,22 +266,20 @@ function validateMain(): string | null {
   if (connectionMode.value === 'mqtt') {
     if (!config.mqtt_host?.trim()) return 'MQTT host is required'
     if (!config.mqtt_port || config.mqtt_port <= 0) return 'MQTT port is required'
+    if (!config.mqtt_tls && (config.mqtt_login || config.mqtt_password))
+      return 'Enable TLS before using an MQTT username or password'
     return null
   }
-  if (!(config.gateway_url || '').trim()) return 'Gateway URL is required'
-  if (!(config.gateway_access_client_id || '').trim()) return 'CF Access Client ID is required'
-  if (!(config.gateway_access_client_secret || '').trim())
-    return 'CF Access Client Secret is required'
-  if (!(config.gateway_api_token || '').trim()) return 'API bearer token is required'
-  return null
+  return gatewayConfigError(config)
 }
 
 async function testGatewayConnection() {
   const url = (config.gateway_url || '').trim()
   const clientId = (config.gateway_access_client_id || '').trim()
   const clientSecret = (config.gateway_access_client_secret || '').trim()
-  if (!url || !clientId || !clientSecret) {
-    gatewayTestResult.value = 'URL, Access Client ID and Secret required'
+  const validationError = gatewayConfigError(config)
+  if (validationError) {
+    gatewayTestResult.value = validationError
     gatewayTestSuccess.value = false
     return
   }
@@ -389,30 +311,6 @@ async function testGatewayConnection() {
   }
 }
 
-async function testHaConnection() {
-  if (!config.ha_url || !config.ha_longlived_token) {
-    haTestResult.value = 'URL and token required'
-    haTestSuccess.value = false
-    return
-  }
-  testingHa.value = true
-  haTestResult.value = ''
-  try {
-    await invoke('test_ha_connection', {
-      url: config.ha_url,
-      port: config.ha_port ?? null,
-      token: config.ha_longlived_token,
-    })
-    haTestResult.value = 'Connection OK'
-    haTestSuccess.value = true
-  } catch (e) {
-    haTestResult.value = `Failed: ${e?.toString() || e}`
-    haTestSuccess.value = false
-  } finally {
-    testingHa.value = false
-  }
-}
-
 async function handleSave() {
   const validationError = validateMain()
   if (validationError) {
@@ -428,9 +326,7 @@ async function handleSave() {
     } else {
       config.gateway_enabled = false
     }
-    if (config.ha_url?.trim() && config.ha_longlived_token?.trim()) {
-      config.ha_use_direct_api = true
-    }
+    prepareFeatureConfig(config)
     config.setup_completed = true
     await invoke('save_config', { config: { ...config } })
     emit('complete', { ...config })
@@ -453,8 +349,7 @@ onMounted(async () => {
       config.gateway_enabled = false
     }
     if (!config.mqtt_port) config.mqtt_port = 1883
-    if (config.ha_port == null) config.ha_port = 8123
-    if (config.mqtt_ha_port == null) config.mqtt_ha_port = 1883
+    prepareFeatureConfig(config)
   } catch (e) {
     logger.warn('Setup wizard failed to load config:', e)
   }

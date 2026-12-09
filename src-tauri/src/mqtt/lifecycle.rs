@@ -1,9 +1,9 @@
 //! Per-client cancellation and telemetry coalescing. Camera and inverter clients
 //! never share emission state; queued work cannot revive a stopped session.
 use super::{note_state_emit, InverterState};
-use std::sync::{Arc, Mutex};
+use crate::notification_session::SessionAppHandle;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tauri::Emitter;
 
 const EMIT_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -13,14 +13,14 @@ impl Shutdown {
         Self(tokio::sync::watch::channel(false).0, Mutex::new(()))
     }
     pub(super) fn stop(&self) {
-        let _guard = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.1.lock().unwrap_or_else(PoisonError::into_inner);
         self.0.send_replace(true);
     }
     pub(super) fn is_stopped(&self) -> bool {
         *self.0.borrow()
     }
     pub(super) fn while_running(&self, action: impl FnOnce()) {
-        let _guard = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.1.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.is_stopped() {
             action();
         }
@@ -55,14 +55,14 @@ impl StateEmitter {
         }))
     }
     pub(super) fn stop(&self) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.active = false;
         state.pending = None;
     }
     fn dispatch(&self, send: impl FnOnce()) {
         // Serialize the final delivery with stop: no trailing delivery after
         // stop returns, including already-awoken timer tasks.
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.active {
             send();
         }
@@ -73,7 +73,7 @@ impl StateEmitter {
         force: bool,
         now: Instant,
     ) -> (bool, Option<Duration>) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.active {
             return (false, None);
         }
@@ -94,7 +94,7 @@ impl StateEmitter {
         (true, None)
     }
     fn take_pending(&self) -> Option<InverterState> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.flush_scheduled = false;
         if !state.active {
             return None;
@@ -107,12 +107,15 @@ impl StateEmitter {
     }
     pub(super) fn emit(
         self: &Arc<Self>,
-        app: &Option<tauri::AppHandle>,
+        app: &Option<SessionAppHandle>,
         snapshot: &InverterState,
         force: bool,
     ) {
-        if crate::ha_api::WINDOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
-            self.0.lock().unwrap_or_else(|e| e.into_inner()).pending = None;
+        if crate::app_visibility::WINDOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending = None;
             return;
         }
         let Some(app) = app else {
@@ -131,7 +134,9 @@ impl StateEmitter {
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(delay).await;
                 if let Some(snapshot) = emitter.take_pending() {
-                    if !crate::ha_api::WINDOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
+                    if !crate::app_visibility::WINDOW_HIDDEN
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
                         emitter.dispatch(|| {
                             let _ = app.emit("mqtt-state-update", snapshot);
                             note_state_emit("flush");

@@ -6,6 +6,32 @@ describe('applyInverterState merge', () => {
     state.value = { booleans: {}, features: {}, ui_config: {} }
   })
 
+  it('replaces backup status so null power never retains an old sample', () => {
+    const backup = {
+      enabled: true,
+      available: true,
+      service: 'com.victronenergy.acload.example',
+      device_instance: 78,
+      name: 'Home',
+      power: -750,
+      measurement_time: 1000,
+      age_seconds: 1,
+    }
+    applyInverterState({ grid_backup: backup, grid_using_backup: true })
+    applyInverterState({
+      grid_backup: { ...backup, available: false, power: null },
+      grid_using_backup: false,
+    })
+    expect(state.value.grid_backup?.power).toBeNull()
+    expect(state.value.grid_using_backup).toBe(false)
+    applyInverterState({ grid_backup: { ...backup, service: null, power: null, available: false } })
+    expect(state.value.grid_backup?.service).toBeNull()
+    applyInverterState({ grid_backup: backup, grid_using_backup: true })
+    applyInverterState({ grid_backup: null })
+    expect(state.value.grid_backup).toBeUndefined()
+    expect(state.value.grid_using_backup).toBe(false)
+  })
+
   it('JSON null does not overwrite an existing number', () => {
     applyInverterState({ car_soc: 66, car_charging_power: 3200 })
     applyInverterState({ car_soc: null as unknown as number, car_charging_power: 3300 })
@@ -36,11 +62,54 @@ describe('applyInverterState merge', () => {
     expect(state.value.car_charging_power).toBe(0)
   })
 
+  it('replaces unavailable gateway loads with explicit empty maps without clearing HA state', () => {
+    applyInverterState({
+      gateway_snapshot: true,
+      loads: { '71': 218 },
+      load_names: { '71': 'TotalUsage' },
+    })
+    applyInverterState({ ha_direct_connected: true })
+    applyInverterState({ gateway_snapshot: true, loads: {}, load_names: {} })
+    expect(state.value.loads).toEqual({})
+    expect(state.value.load_names).toEqual({})
+    expect(state.value.ha_direct_connected).toBe(true)
+  })
+
+  it('keeps loads for partial MQTT updates and failed gateway poll replays', () => {
+    const loads = { '71': 218 }
+    const loadNames = { '71': 'TotalUsage' }
+    applyInverterState({ gateway_snapshot: true, loads, load_names: loadNames })
+    applyInverterState({ gt: 50 })
+    expect(state.value.loads).toEqual(loads)
+    applyInverterState({
+      gateway_snapshot: true,
+      cached_snapshot: true,
+      loads,
+      load_names: loadNames,
+    })
+    expect(state.value.loads).toEqual(loads)
+    expect(state.value.load_names).toEqual(loadNames)
+    expect(state.value.cached_snapshot).toBe(true)
+  })
+
   it('replaces state object identity so shallowRef consumers re-render', () => {
     applyInverterState({ gt: 100 })
     const first = state.value
     applyInverterState({ gt: 200 })
     expect(state.value).not.toBe(first)
     expect(state.value.gt).toBe(200)
+  })
+
+  it('clears ess_mode_observed_at on retained null so the menu cannot stay writable', () => {
+    applyInverterState({
+      ess_mode: { selection_supported: true, selected: 'external_control' },
+      ess_mode_observed_at: 1700000000,
+    })
+    expect(state.value.ess_mode_observed_at).toBe(1700000000)
+    applyInverterState({
+      ess_mode: { selection_supported: true, selected: 'external_control' },
+      ess_mode_observed_at: null,
+    })
+    expect(state.value.ess_mode_observed_at).toBeUndefined()
   })
 })

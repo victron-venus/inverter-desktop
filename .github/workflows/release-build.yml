@@ -1,6 +1,15 @@
 name: Build release assets
 'on':
   workflow_call:
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
     inputs:
       version:
         description: Committed base version, without a v prefix or channel suffix
@@ -24,15 +33,18 @@ defaults:
     shell: bash
 jobs:
   desktop:
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - platform: macos-26
             args: --target aarch64-apple-darwin
             target: aarch64-apple-darwin
             artifact: aarch64-apple-darwin
-          - platform: macos-latest
+          - platform: macos-26
             args: --target x86_64-apple-darwin
             target: x86_64-apple-darwin
             artifact: x86_64-apple-darwin
@@ -47,34 +59,39 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Download frozen release plan
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.release_plan_artifact }}
           path: .
       - name: Set up Python for release plan validation
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
+          python-version: ${{ runner.os == 'Linux' && '3.12.15' || '3.12.10' }}
       - name: Verify committed release version
         run: python3 scripts/check-release-version.py "$RELEASE_VERSION" "$RELEASE_CHANNEL"
       - name: Install frontend dependencies
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 10
+          version: '10.34.7'
       - name: Setup Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: '24.21.0'
           cache: pnpm
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          toolchain: '1.99.1'
+          targets: ${{ matrix.platform == 'macos-26' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - name: Check accepted RC toolchain before compiling
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check-release-toolchain.py --receipt "release-inputs-${{ matrix.artifact }}.json"
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Synchronize candidate version inputs
@@ -92,9 +109,9 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         run: sudo apt-get install -y libappindicator3-dev
       - name: Build desktop installers
-        run:
-          if [ -n "$TAURI_TARGET" ]; then pnpm tauri build --ci --target "$TAURI_TARGET"; else pnpm tauri build
-          --ci; fi
+        run: >-
+          if [ -n "$TAURI_TARGET" ]; then pnpm tauri build --ci --target "$TAURI_TARGET"; else
+          pnpm tauri build --ci; fi
         env:
           TAURI_TARGET: ${{ matrix.target }}
           TAURI_APP_VERSION: ${{ inputs.version }}
@@ -102,62 +119,77 @@ jobs:
         run: python3 scripts/collect-release-desktop.py
         env:
           TAURI_TARGET: ${{ matrix.target }}
+      - name: Build pinned desktop plugin packages
+        run: python3 scripts/build-release-plugins.py
+        env:
+          TAURI_TARGET: ${{ matrix.target }}
       - name: Bind desktop packages to the release plan
         run: >-
           python3 scripts/version_receipt.py create --plan .release-plan.json --inputs .release-inputs.json
           --assets release-output/desktop --output release-output/desktop/release-inputs-${{ matrix.artifact }}.json
       - name: Store release assets
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-assets-desktop-${{ matrix.artifact }}
+          name: release-assets-desktop-${{ matrix.artifact }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: release-output/desktop/*
           if-no-files-found: error
           retention-days: 14
     timeout-minutes: 90
   mobile:
+    permissions:
+      contents: read
+      actions: read
     name: Build mobile artifacts
     runs-on: ${{ matrix.platform }}
+    env:
+      INVERTER_BUILD_PROFILE: mobile
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - platform: macos-26
             type: ios
           - platform: ubuntu-22.04
             type: android
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Download frozen release plan
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.release_plan_artifact }}
           path: .
       - name: Set up Python for release plan validation
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
+          python-version: ${{ runner.os == 'Linux' && '3.12.15' || '3.12.10' }}
       - name: Verify committed release version
         run: python3 scripts/check-release-version.py "$RELEASE_VERSION" "$RELEASE_CHANNEL"
       - name: Install pnpm
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 10
+          version: '10.34.7'
       - name: Setup Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: '24.21.0'
           cache: pnpm
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          targets:
-            ${{ matrix.type == 'ios' && 'aarch64-apple-ios' || 'aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android'
+          toolchain: '1.99.1'
+          targets: >-
+            ${{ matrix.type == 'ios' && 'aarch64-apple-ios' ||
+            'aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android'
             }}
+      - name: Check accepted RC toolchain before compiling
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check-release-toolchain.py --receipt "release-inputs-${{ matrix.type }}.json"
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Synchronize candidate version inputs
@@ -249,23 +281,29 @@ jobs:
           python3 scripts/version_receipt.py create --plan .release-plan.json --inputs .release-inputs.json \
             --assets release-output/ios --output release-output/ios/release-inputs-ios.json
           echo "Created inverter-dashboard-ios.ipa"
+
+      - name: iOS – verify packaged core excludes desktop features
+        if: matrix.type == 'ios'
+        run: python3 scripts/check-mobile-native-boundary.py --platform ios --artifact inverter-dashboard-ios.ipa
       - name: Store release assets
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-assets-mobile-ios
+          name: release-assets-mobile-ios-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: release-output/ios/*
           if-no-files-found: error
           retention-days: 14
         if: matrix.type == 'ios'
       - name: Android – setup Java
         if: matrix.type == 'android'
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
       - name: Android – setup SDK
         if: matrix.type == 'android'
-        uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: platform-tools
       - name: Android – install required SDK components (compileSdk 36, build-tools 34.0.0)
         if: matrix.type == 'android'
         run: bash scripts/ci-android-install-sdk.sh
@@ -276,17 +314,30 @@ jobs:
             https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar \
             --output "$RUNNER_TEMP/bundletool.jar"
           echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum --check
+      - name: Verify committed Gradle bootstrap
+        if: matrix.type == 'android'
+        run: python3 scripts/android/verify_gradle_wrapper.py
       - name: Android – init project
         if: matrix.type == 'android'
         run: pnpm tauri android init --ci
+      - name: Verify initialized Gradle bootstrap
+        if: matrix.type == 'android'
+        run: python3 scripts/android/verify_gradle_wrapper.py
       - name: Android – build
         if: matrix.type == 'android'
         env:
           TAURI_APP_VERSION: ${{ inputs.version }}
-        run: pnpm tauri android build --ci
+          ORG_GRADLE_PROJECT_inverterAndroidBothPackages: 'true'
+        run: pnpm tauri android build --ci --apk
       - name: Android – verify release bundle native alignment
         if: matrix.type == 'android'
         run: python3 scripts/android/check_native_alignment.py src-tauri/gen/android/app/build/outputs/bundle/universalRelease/app-universal-release.aab
+      - name: Android – verify packaged core excludes desktop features
+        if: matrix.type == 'android'
+        run: >-
+          python3 scripts/check-mobile-native-boundary.py --platform android --artifact
+          src-tauri/gen/android/app/build/outputs/bundle/universalRelease/*.aab
+          src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
       - name: Android – sign artifacts
         if: matrix.type == 'android' && github.repository_owner == 'victron-venus'
         env:
@@ -396,9 +447,9 @@ jobs:
           python3 scripts/version_receipt.py create --plan .release-plan.json --inputs .release-inputs.json \
             --assets release-output/android --output release-output/android/release-inputs-android.json
       - name: Store release assets
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-assets-mobile-android
+          name: release-assets-mobile-android-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: release-output/android/*
           if-no-files-found: error
           retention-days: 14

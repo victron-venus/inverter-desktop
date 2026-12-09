@@ -1,15 +1,17 @@
-use chrono::{TimeZone, Utc};
-use rumqttc::{Client, ConnectReturnCode, MqttOptions, Packet, QoS, SubscribeFilter};
+use crate::notification_session::{NotificationSession, SessionAppHandle};
+use crate::utc_time;
+use rumqttc::{
+    Client, ConnectReturnCode, MqttOptions, Packet, PublishOptions, QoS, SubscribeFilter,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tauri::Emitter;
 
-use crate::ha_api::HaEntityEntry;
 mod cerbo;
 mod lifecycle;
+mod security;
 use lifecycle::{CancelOnDrop, Shutdown, StateEmitter};
 
 const MQTT_KEEP_ALIVE_SECS: u64 = 60;
@@ -22,12 +24,37 @@ const KEEPALIVE_INTERVAL_SECS: u64 = 45;
 /// acload (3512a15) that became 11 > 10 and froze the loop right after
 /// "Discovered Cerbo portal ID" — UI stuck at all zeros, no state emits.
 const MQTT_QUEUE_CAPACITY: usize = 64;
-const CONSOLE_MAX_LINES: usize = 50;
 /// Calm MQTT reconnect delay (seconds): 5 → 10 → 20 → 40 → 60 cap.
 pub fn mqtt_reconnect_delay_secs(attempt: u32) -> u64 {
     let shift = attempt.min(4);
     let delay = 5u64.saturating_mul(1u64 << shift);
     delay.min(60)
+}
+
+type MqttLoopError = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Default)]
+struct MqttLoopOutcome {
+    ever_connected: bool,
+    error: Option<MqttLoopError>,
+}
+
+impl MqttLoopOutcome {
+    fn failed(ever_connected: bool, error: MqttLoopError) -> Self {
+        Self {
+            ever_connected,
+            error: Some(error),
+        }
+    }
+
+    fn reconnect_delay(&self, attempt: &mut u32) -> u64 {
+        if self.ever_connected {
+            *attempt = 0;
+        }
+        let delay = mqtt_reconnect_delay_secs(*attempt);
+        *attempt = attempt.saturating_add(1);
+        delay
+    }
 }
 
 /// Short TCP + MQTT CONNACK probe. Does not leave a permanent client.
@@ -37,7 +64,9 @@ pub fn test_mqtt_connection(
     port: u16,
     username: Option<&str>,
     password: Option<&str>,
+    tls: bool,
 ) -> Result<(), String> {
+    let transport = security::transport(tls, username, password)?;
     let host = host.trim();
     if host.is_empty() {
         return Err("MQTT host is required".into());
@@ -58,8 +87,8 @@ pub fn test_mqtt_connection(
     // MQTT CONNECT / CONNACK on a helper thread so a stuck broker cannot block
     // the caller beyond `overall_timeout`.
     let host_owned = host.to_string();
-    let user_owned = username.map(|s| s.to_string());
-    let pass_owned = password.map(|s| s.to_string());
+    let user_owned = username.map(str::to_string);
+    let pass_owned = password.map(str::to_string);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = probe_mqtt_connack(
@@ -67,6 +96,7 @@ pub fn test_mqtt_connection(
             port,
             user_owned.as_deref(),
             pass_owned.as_deref(),
+            transport,
         );
         let _ = tx.send(result);
     });
@@ -81,12 +111,14 @@ fn probe_mqtt_connack(
     port: u16,
     username: Option<&str>,
     password: Option<&str>,
+    transport: rumqttc::Transport,
 ) -> Result<(), String> {
     let client_id = format!(
         "inverter-desktop-probe-{:06x}",
         rand::random::<u32>() & 0xFF_FFFF
     );
     let mut opts = MqttOptions::new(&client_id, (host.to_string(), port));
+    opts.set_transport(transport);
     opts.set_keep_alive(10u16);
     if let (Some(u), Some(p)) = (username, password) {
         if !u.is_empty() && !p.is_empty() {
@@ -176,11 +208,52 @@ pub struct DiscoveredInstance {
     pub name: Option<String>,
 }
 
+/// Authoritative override state acknowledged by inverter-control on Cerbo.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SetpointOverrideStatus {
+    pub value: Option<i32>,
+    pub last_error: Option<String>,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GridBackupStatus {
+    pub enabled: bool,
+    pub available: bool,
+    pub service: Option<String>,
+    pub device_instance: Option<u32>,
+    pub name: Option<String>,
+    pub power: Option<f64>,
+    pub measurement_time: Option<f64>,
+    pub age_seconds: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InverterState {
+    /// Full IGW update: clear absent IGW-owned fields, unlike partial MQTT events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_snapshot: Option<bool>,
+    /// Backend failed-poll replay, not a fresh observation or an upstream field.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub cached_snapshot: Option<bool>,
+    pub grid_backup: Option<GridBackupStatus>,
+    pub grid_using_backup: Option<bool>,
+    /// Genuine daemon receipt time; unrelated Cerbo overlays never renew it.
+    pub grid_backup_observed_at: Option<f64>,
+    /// Control provenance published by inverter-control, not a measurement.
+    pub grid_control_valid: Option<bool>,
+    pub grid_control_reason: Option<String>,
+    pub grid_control_source: Option<String>,
+    pub grid_primary_reason: Option<String>,
+    pub setpoint_override: Option<SetpointOverrideStatus>,
     pub gt: Option<f64>,
     pub g1: Option<f64>,
     pub g2: Option<f64>,
+    /// Explicit source validity. None means this phase has not been observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grid_l1_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grid_l2_available: Option<bool>,
     pub tt: Option<f64>,
     pub t1: Option<f64>,
     pub t2: Option<f64>,
@@ -199,6 +272,8 @@ pub struct InverterState {
     pub ha_direct_connected: Option<bool>,
     pub dry_run: Option<bool>,
     pub ess_mode: Option<EssMode>,
+    #[serde(default, skip_deserializing)]
+    pub ess_mode_observed_at: Option<f64>,
     pub booleans: Option<std::collections::HashMap<String, bool>>,
     pub features: Option<std::collections::HashMap<String, bool>>,
     pub mppt_individual: Option<Vec<f64>>,
@@ -240,11 +315,22 @@ pub struct InverterState {
     pub dryer_time: Option<u64>,
     pub dryer_power: Option<bool>,
     pub latest_version: Option<String>,
-    pub console: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Default)]
 struct RawInverterState {
+    #[serde(skip)]
+    ess_mode_retained: bool,
+    #[serde(default, deserialize_with = "deserialize_grid_backup")]
+    grid_backup: Option<Option<GridBackupStatus>>,
+    grid_using_backup: Option<bool>,
+    grid_control_valid: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    grid_control_reason: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    grid_control_source: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    grid_primary_reason: Option<Option<String>>,
     // Deserialized for completeness / tests; never merged into live tiles.
     #[allow(dead_code)]
     gt: Option<f64>,
@@ -307,7 +393,23 @@ struct RawInverterState {
     // water from Cerbo tank/pump handlers; appliances from HA entities only.
     // Ignoring them in JSON prevents daemon zeros from being tempting to merge.
     latest_version: Option<String>,
-    console: Option<Vec<String>>,
+}
+
+fn deserialize_grid_backup<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<GridBackupStatus>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<GridBackupStatus>::deserialize(deserializer).map(Some)
+}
+
+/// Distinguish an absent key (keep the value) from an explicit null (clear it).
+fn deserialize_optional_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 impl RawInverterState {
@@ -371,6 +473,11 @@ pub(crate) fn inverter_state_name(code: u32) -> String {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EssMode {
+    pub selected: Option<String>,
+    pub vebus_mode: Option<u8>,
+    pub selection_supported: Option<bool>,
+    pub request_id: Option<String>,
+    pub error: Option<String>,
     pub mode_name: Option<String>,
     pub is_external: Option<bool>,
 }
@@ -430,6 +537,9 @@ pub struct Vebus {
 struct SystemTotals {
     g1: Option<f64>,
     g2: Option<f64>,
+    // Distinguish an explicit MQTT null from an unrelated partial update.
+    g1_seen: bool,
+    g2_seen: bool,
     t1: Option<f64>,
     t2: Option<f64>,
 }
@@ -648,7 +758,7 @@ impl CerboDevices {
     fn owns_grid(&self) -> bool {
         self.system
             .values()
-            .any(|e| e.data.g1.is_some() || e.data.g2.is_some())
+            .any(|e| e.data.g1_seen || e.data.g2_seen)
             || self.vebus.values().any(|e| {
                 e.data.l1_power.is_some() || e.data.l2_power.is_some() || e.data.ac_power.is_some()
             })
@@ -688,6 +798,8 @@ impl CerboDevices {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UiConfig {
+    pub electricity_tariff: Option<serde_json::Value>,
+    pub electricity_tariff_status: Option<serde_json::Value>,
     pub loads: Option<LoadsConfig>,
     pub home_buttons: Option<Vec<HomeButton>>,
     pub header_toggles: Option<Vec<HeaderToggle>>,
@@ -712,6 +824,8 @@ pub struct HeaderToggle {
     pub id: String,
     pub label: String,
     pub entity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -720,6 +834,9 @@ pub struct DailyStats {
     pub produced_yesterday: Option<f64>,
     pub produced_dollars: Option<f64>,
     pub grid_kwh: Option<f64>,
+    // Keep this optional telemetry envelope independent of the other daily statistics.
+    // The frontend validates its date, coverage and freshness before displaying counters.
+    pub grid_energy: Option<serde_json::Value>,
     pub battery_in: Option<f64>,
     pub battery_out: Option<f64>,
     pub battery_in_yesterday: Option<f64>,
@@ -735,25 +852,6 @@ pub struct SolarForecast {
     pub generated_at: Option<String>,
     pub today_kwh: Option<f64>,
     pub tomorrow_kwh: Option<f64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CameraEvent {
-    pub agent_name: String,
-    pub video_url: String,
-    pub timestamp: Option<String>,
-}
-
-/// Outcome of parsing a camera MQTT payload.
-///
-/// Frigate `type=new` is notify-only (no clip yet). Kerberos, raw URLs, and
-/// Frigate `end`+`has_clip` open a clip window via [`CameraEvent`].
-#[derive(Debug, Clone)]
-enum CameraMqttAction {
-    /// Frigate motion start: OS notification only; do not emit `camera-event`.
-    StartNotify { agent_name: String },
-    /// Notify + emit `camera-event` (clip available).
-    OpenClip(CameraEvent),
 }
 
 struct AlertState {
@@ -831,13 +929,9 @@ struct NotificationState {
 /// ran on every inverter/state message and, while building its merged
 /// snapshot, cloned the state from *before* apply_ev_message landed. The
 /// resulting write-back wiped the freshly-populated EV fields and the tile
-/// toggled on/off in a 2 s loop. SoC never showed because inverter/state
-/// published car_soc=0 when no car was connected, and merge_opt!(car_soc)
-/// happily overwrote the real 0 with the daemon's 0 — wait, 0 is a
-/// perfectly cromulent value. The real issue is that *missing* SoC
-/// (inverter publishes 0 as "not connected") is indistinguishable from a
-/// legitimate 0, so we treat 0 as no-data for SoC and refuse to clobber a
-/// cached real value.
+/// toggled on/off in a 2 s loop. RawInverterState intentionally excludes EV
+/// fields, so a daemon car_soc=0 cannot replace a direct Cerbo sample. Direct
+/// SoC 0 is a valid measurement and follows the same throttle as positive SoC.
 ///
 /// Throttle: per-field, ignore a new sample if the cached sample is younger
 /// than 8 s. The cache survives process_state_update so the tile keeps
@@ -857,14 +951,14 @@ const EV_CACHE_TTL: Duration = Duration::from_secs(8);
 
 impl EvCache {
     /// Apply a new Cerbo sample; returns true if the cache was updated.
-    /// - car_soc: 0 is treated as no-data (refused if cache already populated).
+    /// - car_soc: accept 0; a negative sample cannot replace a cached value.
     /// - power: 0 is a legitimate idle value, accepted.
     /// - throttle: reject a sample if the existing cache is younger than TTL.
     fn update(&mut self, field: EvField, value: f64) -> bool {
         let now = Instant::now();
         let slot = match field {
             EvField::CarSoc => {
-                if value <= 0.0 && self.car_soc.is_some() {
+                if value < 0.0 && self.car_soc.is_some() {
                     return false;
                 }
                 &mut self.car_soc
@@ -929,7 +1023,9 @@ pub struct MqttClient {
     port: u16,
     username: Option<String>,
     password: Option<String>,
-    app_handle: Option<tauri::AppHandle>,
+    transport: rumqttc::Transport,
+    app_handle: Option<SessionAppHandle>,
+    notification_session: Option<NotificationSession>,
     /// Shared so runtime inverter/portal discovery updates W/ ack topics.
     portal_id: Arc<Mutex<Option<String>>>,
     /// Cerbo GX water instances: (tank, pump, valve). Any side may be None;
@@ -939,12 +1035,6 @@ pub struct MqttClient {
     /// Either side may be None — dbus-ev and dbus-evcharger are independent
     /// services, so the EV tile must populate if just one is configured.
     ev_instances: Option<(Option<u32>, Option<u32>)>,
-    camera_topic: Option<String>,
-    frigate_base_url: Option<String>,
-    /// HTTP(S) URL template for Ring-MQTT motion/ding snapshots.
-    /// Placeholders: `{device_id}`, `{location_id}`, `{event}` (motion|ding).
-    /// Example: `http://ha:8123/api/camera_proxy/camera.front_door_snapshot`
-    ring_snapshot_url_template: Option<String>,
     notifications: Arc<Mutex<NotificationState>>,
     alarms: Arc<Mutex<HashMap<String, u8>>>,
     /// Venus-platform notification slots (GUIv2 Notifications/[0-19]).
@@ -953,7 +1043,6 @@ pub struct MqttClient {
     /// banners are suppressed to avoid duplicate/generic "Dvcc alarm" text.
     platform_notifs_seen: Arc<std::sync::atomic::AtomicBool>,
     status_event: String,
-    ha_entity_states: Option<Arc<Mutex<HashMap<String, HaEntityEntry>>>>,
     /// Throttled last-good EV sample cache (see EvCache docs). Wrapped in
     /// Mutex so the run_mqtt_loop closure can hold an Arc clone.
     ev_cache: Arc<Mutex<EvCache>>,
@@ -964,7 +1053,7 @@ pub struct MqttClient {
 }
 
 /// Notification pushed by inverter-control on {prefix}/notifications.
-#[derive(serde::Deserialize, serde::Serialize, Clone, Debug)]
+#[derive(serde::Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
 pub struct MqttNotification {
     pub id: String,
     pub level: String,
@@ -985,7 +1074,7 @@ pub struct MqttNotification {
 /// those live on separate battery paths (System/MaxCellVoltage,
 /// System/MaxVoltageCellId, Cell/*/Voltage) and are not in this payload.
 #[derive(Debug, Clone, Default)]
-struct PlatformNotifSlot {
+pub(crate) struct PlatformNotifSlot {
     platform_instance: u32,
     slot: u32,
     description: Option<String>,
@@ -1005,6 +1094,51 @@ struct PlatformNotifSlot {
 }
 
 impl PlatformNotifSlot {
+    fn apply_field(&mut self, field: &str, json: &serde_json::Value) {
+        match field {
+            "Description" => self.description = MqttClient::json_value_string(json),
+            "DeviceName" => self.device_name = MqttClient::json_value_string(json),
+            "Service" => self.service = MqttClient::json_value_string(json),
+            "DateTime" => {
+                let next = MqttClient::json_value_i64(json);
+                // New event in a recycled slot — allow the banner again.
+                if next.is_some() && next != self.date_time {
+                    self.user_dismissed = false;
+                }
+                self.date_time = next;
+            }
+            "Type" => self.notif_type = MqttClient::json_value_i64(json),
+            "Active" => {
+                self.active = MqttClient::json_value_bool(json);
+                // Condition cleared — next Active=true is a fresh alarm.
+                if self.active == Some(false) {
+                    self.user_dismissed = false;
+                }
+            }
+            "Acknowledged" => self.acknowledged = MqttClient::json_value_bool(json),
+            "Silenced" => self.silenced = MqttClient::json_value_bool(json),
+            _ => {}
+        }
+    }
+
+    /// A complete HTTP snapshot can arrive in any field order. Assemble the slot
+    /// before rendering, so Acknowledged=true never flashes a historical alarm.
+    pub(crate) fn from_gateway_fields(
+        platform_instance: u32,
+        slot: u32,
+        fields: &HashMap<String, serde_json::Value>,
+    ) -> Self {
+        let mut result = Self {
+            platform_instance,
+            slot,
+            ..Default::default()
+        };
+        for (field, value) in fields {
+            result.apply_field(field, &serde_json::json!({ "value": value }));
+        }
+        result
+    }
+
     fn banner_id(&self) -> String {
         format!("victron-platform-{}-{}", self.platform_instance, self.slot)
     }
@@ -1026,7 +1160,7 @@ impl PlatformNotifSlot {
         !desc.is_empty()
     }
 
-    fn to_notification(&self) -> Option<MqttNotification> {
+    pub(crate) fn to_notification(&self) -> Option<MqttNotification> {
         if !self.should_show() {
             return None;
         }
@@ -1046,9 +1180,10 @@ impl PlatformNotifSlot {
             .to_string();
         let ts = self
             .date_time
-            .and_then(|secs| Utc.timestamp_opt(secs, 0).single())
-            .map(|dt| dt.to_rfc3339())
-            .unwrap_or_else(|| Utc::now().to_rfc3339());
+            .and_then(utc_time::notification_timestamp)
+            // MQTT fields arrive separately. Keep the alarm visible while its
+            // DateTime is missing, without presenting an old replay as new.
+            .unwrap_or_default();
         Some(MqttNotification {
             id: self.banner_id(),
             level: self.level().to_string(),
@@ -1202,446 +1337,6 @@ fn pretty_alarm_name(alarm: &str) -> String {
     out
 }
 
-fn match_mqtt_topic(topic: &str, pattern: &str) -> bool {
-    if pattern == topic || pattern == "#" {
-        return true;
-    }
-    let t_parts: Vec<&str> = topic.split('/').collect();
-    let p_parts: Vec<&str> = pattern.split('/').collect();
-
-    if pattern.ends_with("/#") {
-        let prefix_len = p_parts.len() - 1;
-        if t_parts.len() < prefix_len {
-            return false;
-        }
-        return p_parts[..prefix_len]
-            .iter()
-            .zip(t_parts.iter())
-            .all(|(p, t)| *p == "+" || *p == *t);
-    }
-
-    // Very basic MQTT wildcard matching for +
-    if t_parts.len() != p_parts.len() {
-        return false;
-    }
-    for (t, p) in t_parts.iter().zip(p_parts.iter()) {
-        if *p != "+" && *p != *t {
-            return false;
-        }
-    }
-    true
-}
-
-/// Split `camera_topic` on `;`, trim, drop empties.
-/// Supports e.g. `kerberos/desktop/events;frigate/events`.
-fn split_camera_topics(camera_topic: &Option<String>) -> Vec<String> {
-    camera_topic
-        .as_deref()
-        .unwrap_or("")
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-fn camera_topic_matches(topic: &str, camera_topic: &Option<String>) -> bool {
-    split_camera_topics(camera_topic)
-        .iter()
-        .any(|pattern| match_mqtt_topic(topic, pattern))
-}
-
-fn capitalize_agent_name(name: &str) -> String {
-    let mut chars = name.chars();
-    match chars.next() {
-        None => String::new(),
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-    }
-}
-
-/// TTL for remembering Frigate event ids so the same id is never opened twice.
-const FRIGATE_EVENT_ID_TTL: Duration = Duration::from_secs(10 * 60);
-/// Per-camera quiet period after a successful Frigate clip open. Overlapping
-/// sibling events (different ids, same walk-by) typically end within 1–2s.
-const FRIGATE_CAMERA_COOLDOWN: Duration = Duration::from_secs(45);
-
-/// Process-local Frigate clip open memory (event-id TTL + per-camera cooldown).
-struct FrigateClipDedupeState {
-    seen_ids: HashMap<String, Instant>,
-    camera_last_open: HashMap<String, Instant>,
-}
-
-impl FrigateClipDedupeState {
-    fn new() -> Self {
-        Self {
-            seen_ids: HashMap::new(),
-            camera_last_open: HashMap::new(),
-        }
-    }
-
-    fn prune(&mut self, now: Instant) {
-        self.seen_ids
-            .retain(|_, seen_at| now.duration_since(*seen_at) < FRIGATE_EVENT_ID_TTL);
-        self.camera_last_open
-            .retain(|_, last| now.duration_since(*last) < FRIGATE_CAMERA_COOLDOWN);
-    }
-}
-
-static FRIGATE_CLIP_DEDUPE: std::sync::LazyLock<Mutex<FrigateClipDedupeState>> =
-    std::sync::LazyLock::new(|| Mutex::new(FrigateClipDedupeState::new()));
-
-/// Whether a Frigate event should fire (clip open or start notify).
-///
-/// Suppresses (1) the same event `id` within [`FRIGATE_EVENT_ID_TTL`] and
-/// (2) any further admits for the same `camera` within [`FRIGATE_CAMERA_COOLDOWN`]
-/// after a successful admit. On `true`, records id + camera time.
-fn frigate_dedupe_should_admit(
-    state: &mut FrigateClipDedupeState,
-    id: &str,
-    camera: &str,
-    now: Instant,
-    kind: &str,
-) -> bool {
-    state.prune(now);
-
-    if let Some(seen_at) = state.seen_ids.get(id) {
-        if now.duration_since(*seen_at) < FRIGATE_EVENT_ID_TTL {
-            log::info!("Frigate {kind} skipped: duplicate event id (id={id}, camera={camera})");
-            return false;
-        }
-    }
-
-    if let Some(last) = state.camera_last_open.get(camera) {
-        if now.duration_since(*last) < FRIGATE_CAMERA_COOLDOWN {
-            log::info!("Frigate {kind} skipped: camera cooldown (camera={camera}, id={id})");
-            return false;
-        }
-    }
-
-    state.seen_ids.insert(id.to_string(), now);
-    state.camera_last_open.insert(camera.to_string(), now);
-    true
-}
-
-/// Whether a Frigate `end`+`has_clip` event should open a clip window.
-fn frigate_clip_should_open(
-    state: &mut FrigateClipDedupeState,
-    id: &str,
-    camera: &str,
-    now: Instant,
-) -> bool {
-    frigate_dedupe_should_admit(state, id, camera, now, "clip")
-}
-
-/// Whether a Frigate `type=new` event should fire a start-of-motion notification.
-fn frigate_start_should_notify(
-    state: &mut FrigateClipDedupeState,
-    id: &str,
-    camera: &str,
-    now: Instant,
-) -> bool {
-    frigate_dedupe_should_admit(state, id, camera, now, "start notify")
-}
-
-/// Process-local Frigate start-notify memory (separate from clip opens so a
-/// start notify does not suppress the later `end`+`has_clip` window).
-static FRIGATE_START_NOTIFY_DEDUPE: std::sync::LazyLock<Mutex<FrigateClipDedupeState>> =
-    std::sync::LazyLock::new(|| Mutex::new(FrigateClipDedupeState::new()));
-
-/// Serializes tests that mutate the process-global [`FRIGATE_CLIP_DEDUPE`].
-/// Rust's default test harness runs cases in parallel; without this gate,
-/// `reset_frigate_clip_dedupe_for_tests` and successful opens race.
-#[cfg(test)]
-static FRIGATE_DEDUPE_TEST_SERIAL: Mutex<()> = Mutex::new(());
-
-#[cfg(test)]
-fn reset_frigate_clip_dedupe_for_tests() {
-    for lock in [&FRIGATE_CLIP_DEDUPE, &FRIGATE_START_NOTIFY_DEDUPE] {
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = FrigateClipDedupeState::new();
-    }
-}
-
-/// Parse a Frigate MQTT `frigate/events` JSON payload.
-///
-/// - `type == "new"`: start-of-motion OS notification (no clip window).
-/// - `type == "end"` and `has_clip`: open clip after Frigate finishes the event.
-///
-/// Early `update` messages (including `has_clip` false→true) are skipped.
-/// Note: `has_clip` means recording is expected, not that segments are on disk
-/// yet — Frigate often returns HTTP 400 ("No recordings found…") until the
-/// ~10s segment lands; download retries cover that residual race.
-/// Returns `None` when the payload is not Frigate-shaped, should be skipped,
-/// or (for clip open) `frigate_base_url` is missing/empty.
-fn parse_frigate_camera_event(
-    payload: &str,
-    frigate_base_url: Option<&str>,
-) -> Option<CameraMqttAction> {
-    let v: serde_json::Value = serde_json::from_str(payload).ok()?;
-    let event_type = v.get("type")?.as_str()?;
-    let after = v.get("after")?;
-    // Require Frigate-shaped fields so Kerberos/raw payloads don't match.
-    let id = after.get("id")?.as_str()?;
-    let camera = after.get("camera")?.as_str()?;
-    if id.is_empty() || camera.is_empty() {
-        return None;
-    }
-    let agent_name = format!("Frigate {}", capitalize_agent_name(camera));
-
-    if event_type == "new" {
-        {
-            let mut dedupe = FRIGATE_START_NOTIFY_DEDUPE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !frigate_start_should_notify(&mut dedupe, id, camera, Instant::now()) {
-                return None;
-            }
-        }
-        log::info!("Frigate motion start notify (camera={camera}, id={id})");
-        return Some(CameraMqttAction::StartNotify { agent_name });
-    }
-
-    let has_clip = after
-        .get("has_clip")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    // Wait for event end so the clip is more likely fully available.
-    let should_open = event_type == "end" && has_clip;
-    if !should_open {
-        return None;
-    }
-    let Some(base_raw) = frigate_base_url.map(str::trim).filter(|s| !s.is_empty()) else {
-        log::warn!(
-            "Frigate camera event skipped: frigate_base_url is not configured (camera={camera}, id={id})"
-        );
-        return None;
-    };
-
-    {
-        let mut dedupe = FRIGATE_CLIP_DEDUPE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !frigate_clip_should_open(&mut dedupe, id, camera, Instant::now()) {
-            return None;
-        }
-    }
-
-    let base = base_raw.trim_end_matches('/');
-    Some(CameraMqttAction::OpenClip(CameraEvent {
-        agent_name,
-        video_url: format!("{base}/api/events/{id}/clip.mp4"),
-        timestamp: None,
-    }))
-}
-
-/// Parse `ring/<location_id>/camera/<device_id>/(motion|ding)/state`.
-fn parse_ring_camera_topic(topic: &str) -> Option<(&str, &str, &str)> {
-    let parts: Vec<&str> = topic.split('/').collect();
-    if parts.len() != 6 {
-        return None;
-    }
-    if parts[0] != "ring" || parts[2] != "camera" || parts[5] != "state" {
-        return None;
-    }
-    let event = match parts[4] {
-        "motion" | "ding" => parts[4],
-        _ => return None,
-    };
-    let location_id = parts[1];
-    let device_id = parts[3];
-    if location_id.is_empty() || device_id.is_empty() {
-        return None;
-    }
-    Some((location_id, device_id, event))
-}
-
-fn ring_payload_is_on(payload: &str) -> bool {
-    matches!(
-        payload.trim().to_ascii_uppercase().as_str(),
-        "ON" | "TRUE" | "1"
-    )
-}
-
-/// Prefer a single Ring binary_sensor friendly name from HA; otherwise label by event + device id.
-fn ring_agent_name(
-    device_id: &str,
-    event: &str,
-    ha_entity_states: &Option<Arc<Mutex<HashMap<String, HaEntityEntry>>>>,
-) -> String {
-    let kind_label = if event == "ding" { "Ding" } else { "Motion" };
-    if let Some(states) = ha_entity_states {
-        if let Ok(guard) = states.lock() {
-            let suffix = if event == "ding" { "ding" } else { "motion" };
-            let mut matches: Vec<String> = Vec::new();
-            for (id, entry) in guard.iter() {
-                if !id.starts_with("binary_sensor.") || !id.ends_with(suffix) {
-                    continue;
-                }
-                let is_ring = entry
-                    .attributes
-                    .as_ref()
-                    .and_then(|a| a.get("attribution"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_ascii_lowercase().contains("ring"))
-                    .unwrap_or(false);
-                if !is_ring {
-                    continue;
-                }
-                if let Some(name) = entity_friendly_name(entry) {
-                    matches.push(name);
-                }
-            }
-            if matches.len() == 1 {
-                let name = &matches[0];
-                let base = name
-                    .trim_end_matches(" Motion")
-                    .trim_end_matches(" Ding")
-                    .trim_end_matches(" motion")
-                    .trim_end_matches(" ding");
-                return format!("Ring {base}");
-            }
-        }
-    }
-    format!("Ring {kind_label} ({device_id})")
-}
-
-const RING_CAMERA_COOLDOWN: Duration = Duration::from_secs(20);
-
-struct RingDedupeState {
-    camera_last_open: HashMap<String, Instant>,
-}
-
-impl RingDedupeState {
-    fn new() -> Self {
-        Self {
-            camera_last_open: HashMap::new(),
-        }
-    }
-
-    fn prune(&mut self, now: Instant) {
-        self.camera_last_open
-            .retain(|_, last| now.duration_since(*last) < RING_CAMERA_COOLDOWN);
-    }
-}
-
-static RING_DEDUPE: std::sync::LazyLock<Mutex<RingDedupeState>> =
-    std::sync::LazyLock::new(|| Mutex::new(RingDedupeState::new()));
-
-#[cfg(test)]
-static RING_DEDUPE_TEST_SERIAL: Mutex<()> = Mutex::new(());
-
-#[cfg(test)]
-fn reset_ring_dedupe_for_tests() {
-    let mut guard = RING_DEDUPE.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = RingDedupeState::new();
-}
-
-fn ring_should_admit(device_id: &str, event: &str, now: Instant) -> bool {
-    let mut state = RING_DEDUPE.lock().unwrap_or_else(|e| e.into_inner());
-    state.prune(now);
-    let key = format!("{device_id}:{event}");
-    if let Some(last) = state.camera_last_open.get(&key) {
-        if now.duration_since(*last) < RING_CAMERA_COOLDOWN {
-            log::info!("Ring {event} skipped: camera cooldown (device={device_id})");
-            return false;
-        }
-    }
-    state.camera_last_open.insert(key, now);
-    true
-}
-
-fn resolve_ring_snapshot_url(
-    template: &str,
-    location_id: &str,
-    device_id: &str,
-    event: &str,
-) -> String {
-    template
-        .replace("{location_id}", location_id)
-        .replace("{device_id}", device_id)
-        .replace("{event}", event)
-}
-
-/// Parse Ring-MQTT motion/ding state payloads (ON/OFF).
-///
-/// Opens a snapshot window when `ring_snapshot_url_template` is set (HTTP/HTTPS
-/// only — the camera Webview cannot play RTSP). Otherwise notifies only.
-fn parse_ring_camera_event(
-    topic: &str,
-    payload: &str,
-    ring_snapshot_url_template: Option<&str>,
-    ha_entity_states: &Option<Arc<Mutex<HashMap<String, HaEntityEntry>>>>,
-) -> Option<CameraMqttAction> {
-    let (location_id, device_id, event) = parse_ring_camera_topic(topic)?;
-    if !ring_payload_is_on(payload) {
-        return None;
-    }
-    if !ring_should_admit(device_id, event, Instant::now()) {
-        return None;
-    }
-    let agent_name = ring_agent_name(device_id, event, ha_entity_states);
-    let Some(template_raw) = ring_snapshot_url_template
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        log::info!("Ring {event} notify-only (no ring_snapshot_url_template; device={device_id})");
-        return Some(CameraMqttAction::StartNotify { agent_name });
-    };
-    let video_url = resolve_ring_snapshot_url(template_raw, location_id, device_id, event);
-    if video_url.trim().is_empty() {
-        return Some(CameraMqttAction::StartNotify { agent_name });
-    }
-    log::info!("Ring {event} open snapshot (device={device_id}, url={video_url})");
-    Some(CameraMqttAction::OpenClip(CameraEvent {
-        agent_name,
-        video_url,
-        timestamp: None,
-    }))
-}
-
-/// Resolve a camera MQTT payload to a [`CameraMqttAction`].
-/// Ring-MQTT state topics first; Kerberos JSON (`agent_name` + `video_url`);
-/// Frigate next; raw HTTP(S) URL last.
-fn parse_camera_mqtt_payload(
-    topic: &str,
-    payload: &str,
-    frigate_base_url: &Option<String>,
-    ring_snapshot_url_template: &Option<String>,
-    ha_entity_states: &Option<Arc<Mutex<HashMap<String, HaEntityEntry>>>>,
-) -> Option<CameraMqttAction> {
-    if parse_ring_camera_topic(topic).is_some() {
-        return parse_ring_camera_event(
-            topic,
-            payload,
-            ring_snapshot_url_template.as_deref(),
-            ha_entity_states,
-        );
-    }
-    if let Ok(mut ev) = serde_json::from_str::<CameraEvent>(payload) {
-        if !ev.video_url.trim().is_empty() {
-            if ev.agent_name.trim().is_empty() {
-                ev.agent_name = "Camera".to_string();
-            }
-            return Some(CameraMqttAction::OpenClip(ev));
-        }
-    }
-    // Peek: Frigate-shaped JSON should not fall through to raw-URL.
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
-        if v.get("type").is_some() && v.get("after").is_some() {
-            return parse_frigate_camera_event(payload, frigate_base_url.as_deref());
-        }
-    }
-    let trimmed = payload.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Some(CameraMqttAction::OpenClip(CameraEvent {
-            agent_name: "Camera".to_string(),
-            video_url: trimmed.to_string(),
-            timestamp: None,
-        }));
-    }
-    None
-}
-
 use tauri_plugin_notification::NotificationExt;
 
 const THRESHOLD_LOAD_W: f64 = 1500.0;
@@ -1658,44 +1353,167 @@ fn fmt_watts(v: f64) -> String {
     }
 }
 
-/// Resolve an HA entity's friendly_name, falling back to the entity_id.
-fn entity_friendly_name(entry: &HaEntityEntry) -> Option<String> {
-    entry
-        .attributes
-        .as_ref()
-        .and_then(|a| a.get("friendly_name"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-}
-
-/// Find the HA friendly name for a load key (e.g. `stove` → `sensor.stove_power`'s friendly name).
-/// Matches full entity ids, exact trailing segments, or ids containing the load as a segment,
-/// preferring the most specific (shortest) entity id.
-fn load_friendly_name(
-    load: &str,
-    entity_states: &HashMap<String, HaEntityEntry>,
-) -> Option<String> {
-    let load_lower = load.to_lowercase();
-    let mut best: Option<(String, usize)> = None;
-    for (entity_id, entry) in entity_states {
-        let Some(name) = entity_friendly_name(entry) else {
-            continue;
-        };
-        let eid_lower = entity_id.to_lowercase();
-        let matches = eid_lower == load_lower
-            || eid_lower.ends_with(&load_lower)
-            || eid_lower.ends_with(&format!(".{}", load_lower))
-            || eid_lower.contains(&format!(".{}", load_lower));
-        if matches && best.as_ref().is_none_or(|(_, len)| entity_id.len() < *len) {
-            best = Some((name, entity_id.len()));
-        }
-    }
-    best.map(|(name, _)| name)
-}
-
 impl Drop for MqttClient {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Owned handles used by the blocking rumqttc event loop.
+struct ConnectionLoop {
+    client: Client,
+    portal_id: Arc<Mutex<Option<String>>>,
+    active_portal: Option<String>,
+    shutdown: Arc<Shutdown>,
+    connection_shutdown: Arc<Shutdown>,
+    state: Arc<Mutex<InverterState>>,
+    app_handle: Option<SessionAppHandle>,
+    water_instances: Option<(Option<u32>, Option<u32>, Option<u32>)>,
+    ev_instances: Option<(Option<u32>, Option<u32>)>,
+    notifications: Arc<Mutex<NotificationState>>,
+    alarms: Arc<Mutex<HashMap<String, u8>>>,
+    platform_notifs: Arc<Mutex<HashMap<u32, PlatformNotifSlot>>>,
+    platform_notifs_seen: Arc<std::sync::atomic::AtomicBool>,
+    cerbo_devices: Arc<Mutex<CerboDevices>>,
+    ev_cache: Arc<Mutex<EvCache>>,
+    status_event: String,
+    emitter: Arc<StateEmitter>,
+}
+
+impl ConnectionLoop {
+    fn run(
+        mut self,
+        mut connection: rumqttc::Connection,
+    ) -> Result<MqttLoopOutcome, MqttLoopError> {
+        let mut ever_connected = false;
+        // NOTE: use tokio net (async) instead of blocking rumqttc sync iter.
+        // Since rumqttc's AsyncClient/disconnection requires refactor, keep
+        // spawn_blocking for backward compat but treat EOF as reconnect signal.
+        for event in connection.iter() {
+            if self.shutdown.is_stopped() {
+                break;
+            }
+            match event {
+                Ok(rumqttc::Event::Incoming(Packet::Publish(publish))) => {
+                    self.handle_publish(&publish)
+                }
+                Ok(rumqttc::Event::Incoming(Packet::ConnAck(_))) => {
+                    ever_connected = true;
+                    self.emit_status(true);
+                }
+                Ok(rumqttc::Event::Incoming(_)) => {}
+                Err(e) => {
+                    log::error!("MQTT error: {:?}", e);
+                    // Clear command status before observers can retry after
+                    // the disconnect event, including the IPC getter.
+                    MqttClient::invalidate_connection_state(&self.state);
+                    self.emit_status(false);
+                    return Ok(MqttLoopOutcome::failed(ever_connected, e.into()));
+                }
+                _ => {}
+            }
+        }
+        Ok(MqttLoopOutcome {
+            ever_connected,
+            error: None,
+        })
+    }
+
+    fn emit_status(&self, connected: bool) {
+        if let Some(ref handle) = self.app_handle {
+            self.shutdown.while_running(|| {
+                let _ = handle.emit(&self.status_event, connected);
+            });
+        }
+    }
+
+    fn handle_publish(&mut self, publish: &rumqttc::Publish) {
+        let topic = String::from_utf8_lossy(&publish.topic).to_string();
+        let payload = String::from_utf8(publish.payload.to_vec()).unwrap_or_else(|_| String::new());
+
+        // Portal discovered at runtime via the retained inverter/portal
+        // topic (inverter-control publishes it when no ID is configured).
+        if topic == "inverter/portal" {
+            self.handle_portal_discovery(payload.trim());
+            return;
+        }
+
+        self.shutdown.while_running(|| {
+            MqttClient::handle_message(
+                &topic,
+                &payload,
+                publish.retain,
+                &self.state,
+                &self.app_handle,
+                &self.water_instances,
+                &self.ev_instances,
+                &self.notifications,
+                &self.alarms,
+                &self.platform_notifs,
+                &self.platform_notifs_seen,
+                &self.cerbo_devices,
+                &self.ev_cache,
+                &self.emitter,
+            );
+        });
+    }
+
+    fn handle_portal_discovery(&mut self, id: &str) {
+        if id.is_empty() || self.active_portal.as_deref() == Some(id) {
+            return;
+        }
+        log::info!("Discovered Cerbo portal ID {}", id);
+        let id = id.to_string();
+        self.active_portal = Some(id.clone());
+        if let Ok(mut g) = self.portal_id.lock() {
+            *g = Some(id.clone());
+        }
+        MqttClient::subscribe_portal_topics(&self.client, &id);
+        MqttClient::spawn_keepalive(
+            self.client.clone(),
+            id,
+            self.shutdown.clone(),
+            self.connection_shutdown.clone(),
+        );
+    }
+}
+
+/// Cerbo-owned live tiles that daemon telemetry must never overwrite.
+#[derive(Default)]
+struct CerboOwnership {
+    has_shunt: bool,
+    owns_vebus_mode: bool,
+    owns_chargers: bool,
+    owns_pv: bool,
+    owns_batteries: bool,
+    owns_solar: bool,
+    has_acloads: bool,
+}
+
+impl CerboOwnership {
+    fn detect(cerbo: Option<&Arc<Mutex<CerboDevices>>>) -> Self {
+        let Some(cerbo) = cerbo else {
+            return Self::default();
+        };
+        let Ok(devices) = cerbo.lock() else {
+            return Self::default();
+        };
+        Self {
+            has_shunt: devices.has_shunt(),
+            owns_vebus_mode: devices.owns_vebus_mode(),
+            owns_chargers: devices.owns_chargers(),
+            owns_pv: devices.owns_pv(),
+            owns_batteries: devices.owns_batteries(),
+            owns_solar: devices.owns_solar(),
+            has_acloads: !devices.acloads.is_empty(),
+        }
+    }
+}
+
+/// Move `src` into `dst` when the incoming message carried a value.
+fn merge_opt<T>(dst: &mut Option<T>, src: &mut Option<T>) {
+    if let Some(value) = src.take() {
+        *dst = Some(value);
     }
 }
 
@@ -1715,13 +1533,12 @@ impl MqttClient {
             port,
             username,
             password,
+            transport: rumqttc::Transport::tcp(),
             app_handle: None,
+            notification_session: None,
             portal_id: Arc::new(Mutex::new(None)),
             water_instances: None,
             ev_instances: None,
-            camera_topic: None,
-            frigate_base_url: None,
-            ring_snapshot_url_template: None,
             notifications: Arc::new(Mutex::new(NotificationState {
                 high_consumption: AlertState::new(),
                 low_water: AlertState::new(),
@@ -1732,7 +1549,6 @@ impl MqttClient {
             platform_notifs: Arc::new(Mutex::new(HashMap::new())),
             platform_notifs_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             status_event: "mqtt-connection-status".to_string(),
-            ha_entity_states: None,
             ev_cache: Arc::new(Mutex::new(EvCache::default())),
             shutdown: Arc::new(Shutdown::new()),
             emitter: Arc::new(StateEmitter::new(true)),
@@ -1744,6 +1560,7 @@ impl MqttClient {
     /// do not keep discovering the portal and fighting for messages.
     pub fn stop(&self) {
         self.shutdown.stop();
+        Self::invalidate_connection_state(&self.state);
         self.emitter.stop();
         if let Ok(mut slot) = self.client.lock() {
             if let Some(client) = slot.take() {
@@ -1752,12 +1569,32 @@ impl MqttClient {
         }
     }
 
-    pub fn set_app_handle(&mut self, handle: tauri::AppHandle) {
-        self.app_handle = Some(handle);
+    fn invalidate_connection_state(state: &Arc<Mutex<InverterState>>) {
+        if let Ok(mut state) = state.lock() {
+            state.ess_mode_observed_at = None;
+            state.setpoint_override = None;
+        }
     }
 
-    pub fn set_ha_entity_states(&mut self, states: Arc<Mutex<HashMap<String, HaEntityEntry>>>) {
-        self.ha_entity_states = Some(states);
+    pub(crate) fn override_session(&self, expected: &str) -> Result<NotificationSession, String> {
+        if self.shutdown.is_stopped() {
+            return Err("MQTT connection changed; refresh override status".into());
+        }
+        let session = self
+            .notification_session
+            .as_ref()
+            .ok_or_else(|| "MQTT notification session is not configured".to_string())?;
+        session.ensure_matches(expected)?;
+        Ok(session.clone())
+    }
+
+    pub(crate) fn set_app_handle(
+        &mut self,
+        handle: tauri::AppHandle,
+        notification_session: NotificationSession,
+    ) {
+        self.notification_session = Some(notification_session.clone());
+        self.app_handle = Some(SessionAppHandle::new(handle, notification_session));
     }
 
     pub fn set_portal_id(&mut self, id: Option<String>) {
@@ -1777,29 +1614,33 @@ impl MqttClient {
         self.ev_instances = instances;
     }
 
-    pub fn set_camera_topic(&mut self, topic: Option<String>) {
-        self.camera_topic = topic;
-    }
-
-    pub fn set_frigate_base_url(&mut self, url: Option<String>) {
-        self.frigate_base_url = url;
-    }
-
-    pub fn set_ring_snapshot_url_template(&mut self, url: Option<String>) {
-        self.ring_snapshot_url_template = url;
-    }
-
-    pub fn set_status_event(&mut self, event: String) {
-        self.status_event = event;
-    }
-
     pub fn get_state(&self) -> InverterState {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// IPC hydration must identify the actual native producer, including the
+    /// initial empty snapshot while its connection is still being established.
+    pub(crate) fn get_scoped_state(&self) -> Result<serde_json::Value, String> {
+        self.app_handle
+            .as_ref()
+            .ok_or_else(|| "MQTT notification session is not configured".to_string())?
+            .bind(self.get_state())
+            .map_err(|error| error.to_string())
     }
 
     pub fn emit_current_state(&self, force: bool) {
         self.emitter
             .emit(&self.app_handle, &self.get_state(), force);
+    }
+
+    /// Apply the inverter MQTT policy before starting any network operation.
+    pub fn configure_transport(&mut self, tls: bool) -> Result<(), String> {
+        self.transport =
+            security::transport(tls, self.username.as_deref(), self.password.as_deref())?;
+        Ok(())
     }
 
     pub fn connect(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -1812,6 +1653,7 @@ impl MqttClient {
         let port = self.port;
         let username = self.username.clone();
         let password = self.password.clone();
+        let transport = self.transport.clone();
         let client_id = self.client_id.clone();
 
         let state = self.state.clone();
@@ -1819,15 +1661,11 @@ impl MqttClient {
         let portal_id = self.portal_id.clone();
         let water_instances_owned = self.water_instances;
         let ev_instances_owned = self.ev_instances;
-        let cam_topic_owned = self.camera_topic.clone();
-        let frigate_base_owned = self.frigate_base_url.clone();
-        let ring_snapshot_owned = self.ring_snapshot_url_template.clone();
         let notifications = self.notifications.clone();
         let alarms = self.alarms.clone();
         let platform_notifs = self.platform_notifs.clone();
         let platform_notifs_seen = self.platform_notifs_seen.clone();
         let status_event = self.status_event.clone();
-        let ha_entity_states = self.ha_entity_states.clone();
         let client_slot = self.client.clone();
         let ev_cache = self.ev_cache.clone();
         let shutdown = self.shutdown.clone();
@@ -1840,27 +1678,23 @@ impl MqttClient {
                     log::info!("MQTT client stopped, exiting reconnect loop");
                     break;
                 }
-                // Log error separately so `result` drops before the await
-                {
+                let outcome = {
                     let loop_result = Self::run_mqtt_loop(
                         &host,
                         port,
                         &username,
                         &password,
+                        transport.clone(),
                         &client_id,
                         state.clone(),
                         app_handle.clone(),
                         portal_id.clone(),
                         water_instances_owned,
                         ev_instances_owned,
-                        cam_topic_owned.clone(),
-                        frigate_base_owned.clone(),
-                        ring_snapshot_owned.clone(),
                         notifications.clone(),
                         alarms.clone(),
                         platform_notifs.clone(),
                         platform_notifs_seen.clone(),
-                        ha_entity_states.clone(),
                         &status_event,
                         client_slot.clone(),
                         ev_cache.clone(),
@@ -1868,16 +1702,15 @@ impl MqttClient {
                         emitter.clone(),
                     )
                     .await;
-                    let is_err = loop_result.is_err();
-                    let ever_connected = loop_result.ok() == Some(true);
+                    // A network error after ConnAck is still a failed connection,
+                    // but it must retain its successful-session history for backoff.
+                    let outcome =
+                        loop_result.unwrap_or_else(|error| MqttLoopOutcome::failed(false, error));
                     if shutdown.is_stopped() {
                         log::info!("MQTT client stopped after disconnect");
                         break;
                     }
-                    if ever_connected {
-                        reconnect_attempt = 0;
-                    }
-                    if is_err {
+                    if outcome.error.is_some() {
                         log::error!("MQTT loop ended (err), will reconnect with backoff...");
                     } else {
                         log::info!("MQTT disconnected, will reconnect with backoff...");
@@ -1887,14 +1720,15 @@ impl MqttClient {
                     if let Ok(mut slot) = client_slot.lock() {
                         *slot = None;
                     }
+                    Self::invalidate_connection_state(&state);
                     if let Some(ref handle) = app_handle {
                         shutdown.while_running(|| {
                             let _ = handle.emit(&status_event, false);
                         });
                     }
-                }
-                let delay = mqtt_reconnect_delay_secs(reconnect_attempt);
-                reconnect_attempt = reconnect_attempt.saturating_add(1);
+                    outcome
+                };
+                let delay = outcome.reconnect_delay(&mut reconnect_attempt);
                 log::info!("MQTT reconnect in {delay}s (attempt backoff)");
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
@@ -1906,32 +1740,79 @@ impl MqttClient {
         Ok(())
     }
 
+    /// Apply username/password credentials when both are configured.
+    fn apply_credentials(
+        options: &mut MqttOptions,
+        username: &Option<String>,
+        password: &Option<String>,
+    ) {
+        let (Some(user), Some(pass)) = (username, password) else {
+            return;
+        };
+        if user.is_empty() || pass.is_empty() {
+            return;
+        }
+        options.set_credentials(user, pass.clone());
+    }
+
+    /// Subscribe the configured portal topics and start its keepalive.
+    fn bootstrap_portal(
+        client: &Client,
+        portal_id: &Arc<Mutex<Option<String>>>,
+        shutdown: &Arc<Shutdown>,
+        connection_shutdown: &Arc<Shutdown>,
+    ) -> Option<String> {
+        let guard = portal_id.lock().ok()?;
+        let id = guard.as_deref().filter(|s| !s.is_empty())?.to_string();
+        Self::subscribe_portal_topics(client, &id);
+        Self::spawn_keepalive(
+            client.clone(),
+            id.clone(),
+            shutdown.clone(),
+            connection_shutdown.clone(),
+        );
+        Some(id)
+    }
+
+    /// Store the connected client so publish_command can use it.
+    fn install_client_slot(
+        client_slot: &Arc<Mutex<Option<Client>>>,
+        shutdown: &Arc<Shutdown>,
+        client: &Client,
+    ) -> bool {
+        let Ok(mut slot) = client_slot.lock() else {
+            return true;
+        };
+        if shutdown.is_stopped() {
+            return false;
+        }
+        *slot = Some(client.clone());
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_mqtt_loop(
         host: &str,
         port: u16,
         username: &Option<String>,
         password: &Option<String>,
+        transport: rumqttc::Transport,
         client_id: &str,
         state: Arc<Mutex<InverterState>>,
-        app_handle: Option<tauri::AppHandle>,
+        app_handle: Option<SessionAppHandle>,
         portal_id: Arc<Mutex<Option<String>>>,
         water_instances: Option<(Option<u32>, Option<u32>, Option<u32>)>,
         ev_instances: Option<(Option<u32>, Option<u32>)>,
-        camera_topic: Option<String>,
-        frigate_base_url: Option<String>,
-        ring_snapshot_url_template: Option<String>,
         notifications: Arc<Mutex<NotificationState>>,
         alarms: Arc<Mutex<HashMap<String, u8>>>,
         platform_notifs: Arc<Mutex<HashMap<u32, PlatformNotifSlot>>>,
         platform_notifs_seen: Arc<std::sync::atomic::AtomicBool>,
-        ha_entity_states: Option<Arc<Mutex<HashMap<String, HaEntityEntry>>>>,
         status_event: &str,
         client_slot: Arc<Mutex<Option<Client>>>,
         ev_cache: Arc<Mutex<EvCache>>,
         shutdown: Arc<Shutdown>,
         emitter: Arc<StateEmitter>,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<MqttLoopOutcome, MqttLoopError> {
         let connection_shutdown = Arc::new(Shutdown::new());
         let _connection_guard = CancelOnDrop(connection_shutdown.clone());
         let keepalive_secs = MQTT_KEEP_ALIVE_SECS;
@@ -1941,170 +1822,66 @@ impl MqttClient {
         // stale broker session cannot kick this client off the broker.
         let client_id = format!("{}-{:06x}", client_id, rand::random::<u32>() & 0xFF_FFFF);
         let mut mqttoptions = MqttOptions::new(&client_id, (host.to_string(), port));
+        // A complete seasonal tariff can approach 100 KB, in addition to telemetry.
+        mqttoptions.set_max_packet_size(1024 * 1024, 128 * 1024);
+        mqttoptions.set_transport(transport);
         mqttoptions.set_keep_alive(keepalive_secs as u16);
+        Self::apply_credentials(&mut mqttoptions, username, password);
 
-        if let (Some(u), Some(p)) = (username, password) {
-            if !u.is_empty() && !p.is_empty() {
-                mqttoptions.set_credentials(u, p.clone());
-            }
-        }
-
-        let (client, mut connection) = Client::builder(mqttoptions).capacity(queue_cap).build();
-
-        // Store the connected client so publish_command can use it.
-        if let Ok(mut slot) = client_slot.lock() {
-            if shutdown.is_stopped() {
-                return Ok(false);
-            }
-            *slot = Some(client.clone());
+        let (client, connection) = Client::builder(mqttoptions).capacity(queue_cap).build();
+        if !Self::install_client_slot(&client_slot, &shutdown, &client) {
+            return Ok(MqttLoopOutcome::default());
         }
 
         // Subscribe to topics using QoS 1 (AtLeastOnce)
         client.subscribe("inverter/state", QoS::AtLeastOnce)?;
-        client.subscribe("inverter/console", QoS::AtLeastOnce)?;
+        client.subscribe("inverter/setpoint_override", QoS::AtLeastOnce)?;
         client.subscribe("inverter/notifications", QoS::AtLeastOnce)?;
         // Portal ID advertised by inverter-control (retained) - lets the app
         // find the N/<portal>/... water/alarms topics with no manual config.
         client.subscribe("inverter/portal", QoS::AtLeastOnce)?;
 
         // Victron alarms + dbus-pump water topics for a configured portal
-        let mut active_portal: Option<String> = None;
-        if let Ok(guard) = portal_id.lock() {
-            if let Some(id) = guard.as_deref().filter(|s| !s.is_empty()) {
-                Self::subscribe_portal_topics(&client, id);
-                Self::spawn_keepalive(
-                    client.clone(),
-                    id.to_string(),
-                    shutdown.clone(),
-                    connection_shutdown.clone(),
-                );
-                active_portal = Some(id.to_string());
-            }
-        }
+        let active_portal =
+            Self::bootstrap_portal(&client, &portal_id, &shutdown, &connection_shutdown);
 
-        for cam_topic in split_camera_topics(&camera_topic) {
-            client.subscribe(&cam_topic, QoS::AtMostOnce)?;
-            log::info!("Subscribed to camera topic {cam_topic}");
-        }
+        let connection_loop = ConnectionLoop {
+            client,
+            portal_id,
+            active_portal,
+            shutdown: shutdown.clone(),
+            connection_shutdown,
+            state: state.clone(),
+            app_handle: app_handle.clone(),
+            water_instances,
+            ev_instances,
+            notifications,
+            alarms,
+            platform_notifs,
+            platform_notifs_seen,
+            cerbo_devices: Arc::new(Mutex::new(CerboDevices::default())),
+            ev_cache,
+            status_event: status_event.to_string(),
+            emitter: emitter.clone(),
+        };
+        let con_result = tokio::task::spawn_blocking(move || connection_loop.run(connection)).await;
 
-        // NOTE: use tokio net (async) instead of blocking rumqttc sync iter.
-        // Since rumqttc's AsyncClient/disconnection requires refactor, keep
-        // spawn_blocking for backward compat but treat EOF as reconnect signal.
-        let state_c = state.clone();
-        let app_c = app_handle.clone();
-        let cam_c = camera_topic.clone();
-        let frigate_c = frigate_base_url.clone();
-        let ring_c = ring_snapshot_url_template.clone();
-        let water_c = water_instances;
-        let ev_c = ev_instances;
-        let notif_c = notifications.clone();
-        let alarms_c = alarms.clone();
-        let platform_notifs_c = platform_notifs.clone();
-        let platform_notifs_seen_c = platform_notifs_seen.clone();
-        let portal_id_c = portal_id.clone();
-        let ha_states_c = ha_entity_states.clone();
-        let cerbo_devices: Arc<Mutex<CerboDevices>> = Arc::new(Mutex::new(CerboDevices::default()));
-        let cerbo_c = cerbo_devices.clone();
-        let ev_cache_c = ev_cache.clone();
-        let se = status_event.to_string();
-        let outer_shutdown = shutdown.clone();
-        let con_result = tokio::task::spawn_blocking(move || {
-            // Portal discovered at runtime via the retained inverter/portal
-            // topic (inverter-control publishes it when no ID is configured).
-            let mut ever_connected = false;
-            for event in connection.iter() {
-                if shutdown.is_stopped() {
-                    break;
-                }
-                match event {
-                    Ok(rumqttc::Event::Incoming(rumqttc::Packet::Publish(publish))) => {
-                        // Use closures instead of closures capturing vars below
-                        let topic = String::from_utf8_lossy(&publish.topic).to_string();
-                        let payload = String::from_utf8(publish.payload.to_vec())
-                            .unwrap_or_else(|_| String::new());
-
-                        if topic == "inverter/portal" {
-                            let id = payload.trim().to_string();
-                            if !id.is_empty() && active_portal.as_deref() != Some(id.as_str()) {
-                                log::info!("Discovered Cerbo portal ID {}", id);
-                                active_portal = Some(id.clone());
-                                if let Ok(mut g) = portal_id_c.lock() {
-                                    *g = Some(id.clone());
-                                }
-                                Self::subscribe_portal_topics(&client, &id);
-                                Self::spawn_keepalive(
-                                    client.clone(),
-                                    id,
-                                    shutdown.clone(),
-                                    connection_shutdown.clone(),
-                                );
-                            }
-                            continue;
-                        }
-
-                        shutdown.while_running(|| {
-                            Self::handle_message(
-                                &topic,
-                                &payload,
-                                &state_c,
-                                &app_c,
-                                &cam_c,
-                                &frigate_c,
-                                &ring_c,
-                                &water_c,
-                                &ev_c,
-                                &notif_c,
-                                &alarms_c,
-                                &platform_notifs_c,
-                                &platform_notifs_seen_c,
-                                &ha_states_c,
-                                &cerbo_c,
-                                &ev_cache_c,
-                                &emitter,
-                            )
-                        });
-                    }
-                    Ok(rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_))) => {
-                        ever_connected = true;
-                        if let Some(ref handle) = app_c {
-                            shutdown.while_running(|| {
-                                let _ = handle.emit(&se, true);
-                            });
-                        }
-                    }
-                    Ok(rumqttc::Event::Incoming(_)) => {}
-                    Err(e) => {
-                        log::error!("MQTT error: {:?}", e);
-                        // Emit disconnect and return (exit for reconnect)
-                        if let Some(ref handle) = app_c {
-                            shutdown.while_running(|| {
-                                let _ = handle.emit(&se, false);
-                            });
-                        }
-                        return Err(e.into());
-                    }
-                    _ => {}
-                }
-            }
-            Ok::<bool, Box<dyn std::error::Error + Send + Sync>>(ever_connected)
-        })
-        .await;
-
-        let ever_connected = match con_result {
+        let outcome = match con_result {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => return Err(e),
             Err(e) => return Err(e.into()),
         };
 
-        // Connection ended cleanly (EOF) — signal reconnect
-        if !outer_shutdown.is_stopped() {
+        // A finished connection cannot retain command readiness while waiting.
+        Self::invalidate_connection_state(&state);
+        if outcome.error.is_none() && !shutdown.is_stopped() {
             if let Some(ref handle) = app_handle {
-                outer_shutdown.while_running(|| {
+                shutdown.while_running(|| {
                     let _ = handle.emit(status_event, false);
                 });
             }
         }
-        Ok(ever_connected)
+        Ok(outcome)
     }
 
     /// Subscribe the GX portal topics (alarms + dbus-pump water + active loads).
@@ -2173,7 +1950,7 @@ impl MqttClient {
                     _ = connection.cancelled() => break,
                     _ = interval.tick() => {
                         // Never block a Tokio worker on a full sync-client queue.
-                        if client.try_publish(&topic, QoS::AtMostOnce, false, "").is_err() {
+                        if client.try_publish(&topic, "", PublishOptions::at_most_once()).is_err() {
                             break;
                         }
                     }
@@ -2182,77 +1959,405 @@ impl MqttClient {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn handle_message(
-        topic: &str,
-        payload: &str,
+    /// Lock state, overlay discovered GX devices and return the merged snapshot.
+    fn merged_snapshot(
         state: &Arc<Mutex<InverterState>>,
-        app_handle: &Option<tauri::AppHandle>,
-        camera_topic: &Option<String>,
-        frigate_base_url: &Option<String>,
-        ring_snapshot_url_template: &Option<String>,
-        water_instances: &Option<(Option<u32>, Option<u32>, Option<u32>)>,
-        ev_instances: &Option<(Option<u32>, Option<u32>)>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+    ) -> Option<InverterState> {
+        let mut guard = state.lock().ok()?;
+        if let Ok(d) = cerbo_devices.lock() {
+            Self::apply_cerbo_to_state(&d, &mut guard);
+        }
+        Some(guard.clone())
+    }
+
+    /// Overlay discovered GX devices onto state and emit the merged snapshot.
+    fn emit_merged_snapshot(
+        state: &Arc<Mutex<InverterState>>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        app_handle: &Option<SessionAppHandle>,
+        emitter: &Arc<StateEmitter>,
+    ) -> bool {
+        let Some(snapshot) = Self::merged_snapshot(state, cerbo_devices) else {
+            return false;
+        };
+        emitter.emit(app_handle, &snapshot, false);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_state_message(
+        payload: &str,
+        retained: bool,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
         notifications: &Arc<Mutex<NotificationState>>,
-        alarms: &Arc<Mutex<HashMap<String, u8>>>,
-        platform_notifs: &Arc<Mutex<HashMap<u32, PlatformNotifSlot>>>,
-        platform_notifs_seen: &Arc<std::sync::atomic::AtomicBool>,
-        ha_entity_states: &Option<Arc<Mutex<HashMap<String, HaEntityEntry>>>>,
         cerbo_devices: &Arc<Mutex<CerboDevices>>,
         ev_cache: &Arc<Mutex<EvCache>>,
         emitter: &Arc<StateEmitter>,
     ) {
-        if topic == "inverter/state" {
-            match serde_json::from_str::<RawInverterState>(payload) {
-                Ok(mut raw) => {
-                    raw.resolve_short_battery_keys();
-                    Self::process_state_update(
-                        raw,
-                        state.clone(),
-                        app_handle.clone(),
-                        notifications.clone(),
-                        ha_entity_states.clone(),
-                        Some(cerbo_devices.clone()),
-                        ev_cache.clone(),
-                        emitter,
-                    );
-                    // Log Cerbo-derived live tiles after merge, not raw daemon gt/tt/soc.
-                    if let Ok(guard) = state.lock() {
-                        note_inverter_state_recv(&guard);
-                    }
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Bad inverter/state payload ({} bytes): {}",
-                        payload.len(),
-                        e
-                    );
+        match serde_json::from_str::<RawInverterState>(payload) {
+            Ok(mut raw) => {
+                raw.ess_mode_retained = retained;
+                raw.resolve_short_battery_keys();
+                Self::process_state_update(
+                    raw,
+                    state.clone(),
+                    app_handle.clone(),
+                    notifications.clone(),
+                    Some(cerbo_devices.clone()),
+                    ev_cache.clone(),
+                    emitter,
+                );
+                // Log Cerbo-derived live tiles after merge, not raw daemon gt/tt/soc.
+                if let Ok(guard) = state.lock() {
+                    note_inverter_state_recv(&guard);
                 }
             }
-        } else if topic == "inverter/notifications" {
-            match serde_json::from_str::<MqttNotification>(payload) {
-                Ok(mut notification) => {
-                    // Ensure timestamp is present (add if missing)
-                    if notification.ts.is_empty() {
-                        notification.ts = Utc::now().to_rfc3339();
-                    }
-                    if let Some(ref handle) = app_handle {
-                        let _ = handle.emit("mqtt-notification", &notification);
-                        // Mirror to OS notification like local alerts
-                        let _ = handle
-                            .notification()
-                            .builder()
-                            .title(&notification.title)
-                            .body(&notification.body)
-                            .show();
+            Err(e) => {
+                log::warn!(
+                    "Bad inverter/state payload ({} bytes): {}",
+                    payload.len(),
+                    e
+                );
+            }
+        }
+    }
+
+    fn handle_setpoint_override_message(
+        payload: &str,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
+    ) {
+        match serde_json::from_str::<SetpointOverrideStatus>(payload) {
+            Ok(status) => {
+                if let Ok(mut guard) = state.lock() {
+                    guard.setpoint_override = Some(status.clone());
+                }
+                if let Some(handle) = app_handle {
+                    let _ = handle.emit("setpoint-override-update", &status);
+                }
+            }
+            Err(error) => log::warn!("Invalid inverter-control override status: {error}"),
+        }
+    }
+
+    fn handle_notification_message(
+        topic: &str,
+        payload: &str,
+        app_handle: &Option<SessionAppHandle>,
+    ) {
+        match serde_json::from_str::<MqttNotification>(payload) {
+            Ok(notification) => {
+                if let Some(handle) = app_handle {
+                    let _ = handle.emit("mqtt-notification", &notification);
+                    // Mirror to OS notification like local alerts
+                    let _ = handle
+                        .notification()
+                        .builder()
+                        .title(&notification.title)
+                        .body(&notification.body)
+                        .show();
+                }
+            }
+            Err(e) => log::warn!("Bad notification payload on {}: {}", topic, e),
+        }
+    }
+
+    /// Resolve the configured/active water instances from discovered devices.
+    fn active_water_instances(
+        water_instances: &Option<(Option<u32>, Option<u32>, Option<u32>)>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+    ) -> (Option<u32>, Option<u32>, Option<u32>) {
+        let d = cerbo_devices.lock().ok();
+        let (pref_tank, pref_pump, pref_valve) = match water_instances {
+            Some((t, p, v)) => (*t, *p, *v),
+            None => (None, None, None),
+        };
+        let active_tank = d
+            .as_ref()
+            .map(|dev| Self::resolve_active_instance(pref_tank, &dev.tanks))
+            .unwrap_or(pref_tank);
+        let active_pump = d
+            .as_ref()
+            .map(|dev| Self::resolve_active_instance(pref_pump, &dev.pumps))
+            .unwrap_or(pref_pump);
+        let active_valve = d
+            .as_ref()
+            .map(|dev| {
+                // Prefer configured valve; else first pump that is not the active pump.
+                if let Some(v) = pref_valve {
+                    if dev.pumps.is_empty() || dev.pumps.contains_key(&v) {
+                        return Some(v);
                     }
                 }
-                Err(e) => log::warn!("Bad notification payload on {}: {}", topic, e),
+                dev.pumps.keys().copied().find(|i| Some(*i) != active_pump)
+            })
+            .unwrap_or(pref_valve);
+        (active_tank, active_pump, active_valve)
+    }
+
+    /// Apply a tank/pump value when the instance is the active selection.
+    fn apply_water_value(
+        kind: &str,
+        path: &str,
+        inst: u32,
+        payload: &str,
+        water_instances: &Option<(Option<u32>, Option<u32>, Option<u32>)>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        state: &Arc<Mutex<InverterState>>,
+    ) -> bool {
+        if !matches!(path, "Level" | "State" | "Mode") {
+            return false;
+        }
+        let Some(value) = Self::parse_cerbo_value(payload) else {
+            return false;
+        };
+        let (active_tank, active_pump, active_valve) =
+            Self::active_water_instances(water_instances, cerbo_devices);
+        let Ok(mut guard) = state.lock() else {
+            return false;
+        };
+        match (kind, path, inst) {
+            ("tank", "Level", i) if Some(i) == active_tank => {
+                guard.water_level = Some(value);
+                true
             }
-        } else if topic.starts_with("N/")
-            && topic.contains("/platform/")
-            && topic.contains("/Notifications/")
+            ("pump", "State", i) if Some(i) == active_pump => {
+                guard.pump_switch = Some(value >= 0.5);
+                true
+            }
+            ("pump", "State", i) if Some(i) == active_valve => {
+                guard.water_valve = Some(value >= 0.5);
+                true
+            }
+            ("pump", "Mode", i) if Some(i) == active_pump => {
+                guard.water_pump_mode = Some(value as u8);
+                true
+            }
+            ("pump", "Mode", i) if Some(i) == active_valve => {
+                guard.water_valve_mode = Some(value as u8);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Apply a Soc/Power value for the active EV or EV charger selection.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_ev_value(
+        kind: &str,
+        path: &str,
+        inst: u32,
+        payload: &str,
+        ev_instances: &Option<(Option<u32>, Option<u32>)>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        state: &Arc<Mutex<InverterState>>,
+        ev_cache: &Arc<Mutex<EvCache>>,
+    ) -> bool {
+        if !matches!(path, "Soc" | "Ac/Power") {
+            return false;
+        }
+        let Some(value) = Self::parse_cerbo_value(payload) else {
+            return false;
+        };
+        let effective = {
+            let d = cerbo_devices.lock().ok();
+            let ev_pref = ev_instances.as_ref().and_then(|(e, _)| *e);
+            let evc_pref = ev_instances.as_ref().and_then(|(_, c)| *c);
+            let active_ev = d
+                .as_ref()
+                .map(|dev| Self::resolve_active_instance(ev_pref, &dev.evs))
+                .unwrap_or(ev_pref);
+            let active_evc = d
+                .as_ref()
+                .map(|dev| Self::resolve_active_instance(evc_pref, &dev.evchargers))
+                .unwrap_or(evc_pref);
+            (active_ev, active_evc)
+        };
+        let (mut guard, mut cache) = match (state.lock(), ev_cache.lock()) {
+            (Ok(g), Ok(c)) => (g, c),
+            _ => return false,
+        };
+        Self::apply_ev_message(
+            &mut guard,
+            &mut cache,
+            kind,
+            inst,
+            path,
+            value,
+            &Some(effective),
+        )
+        .is_some()
+    }
+
+    /// Handle N/<portal>/<kind>/<inst>/<path> for discovered GX battery/MPPT devices.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_device_message(
+        kind: &str,
+        inst: u32,
+        path: &str,
+        payload: &str,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
+        alarms: &Arc<Mutex<HashMap<String, u8>>>,
+        platform_notifs: &Arc<Mutex<HashMap<u32, PlatformNotifSlot>>>,
+        platform_notifs_seen: &Arc<std::sync::atomic::AtomicBool>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        emitter: &Arc<StateEmitter>,
+    ) {
+        let applied = cerbo_devices
+            .lock()
+            .ok()
+            .map(|mut d| {
+                d.sweep_stale();
+                Self::apply_device_message(&mut d, kind, inst, path, payload)
+            })
+            .unwrap_or(false);
+        if !applied {
+            return;
+        }
+        Self::emit_merged_snapshot(state, cerbo_devices, app_handle, emitter);
+        if kind == "battery" && Self::is_battery_cell_path(path) {
+            Self::reemit_platform_notifications_with_cell_detail(
+                platform_notifs,
+                cerbo_devices,
+                app_handle,
+            );
+            Self::reemit_alarm_notifications_with_cell_detail(
+                alarms,
+                platform_notifs_seen,
+                cerbo_devices,
+                app_handle,
+            );
+        }
+    }
+
+    /// Handle N/<portal>/tank|pump/<inst>/<path> from dbus-pump on the GX.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_water_message(
+        kind: &str,
+        inst: u32,
+        path: &str,
+        payload: &str,
+        water_instances: &Option<(Option<u32>, Option<u32>, Option<u32>)>,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        emitter: &Arc<StateEmitter>,
+    ) {
+        // Always discover every instance; apply Level/State/Mode only for the
+        // active (preferred-if-still-present, else first-found) selection.
+        let discovered = cerbo_devices
+            .lock()
+            .ok()
+            .map(|mut d| {
+                d.sweep_stale();
+                Self::apply_named_discovery(&mut d, kind, inst, path, payload);
+                true
+            })
+            .unwrap_or(false);
+        let applied_value = Self::apply_water_value(
+            kind,
+            path,
+            inst,
+            payload,
+            water_instances,
+            cerbo_devices,
+            state,
+        );
+        if discovered || applied_value {
+            Self::emit_merged_snapshot(state, cerbo_devices, app_handle, emitter);
+        }
+    }
+
+    /// Handle N/<portal>/ev|evcharger/<inst>/<path> from dbus-ev on the GX.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_ev_message(
+        kind: &str,
+        inst: u32,
+        path: &str,
+        payload: &str,
+        ev_instances: &Option<(Option<u32>, Option<u32>)>,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        ev_cache: &Arc<Mutex<EvCache>>,
+        emitter: &Arc<StateEmitter>,
+    ) {
+        // Discover every instance; apply Soc/Power only for the active selection.
+        let _ = cerbo_devices.lock().ok().map(|mut d| {
+            d.sweep_stale();
+            Self::apply_named_discovery(&mut d, kind, inst, path, payload);
+        });
+        let applied = Self::apply_ev_value(
+            kind,
+            path,
+            inst,
+            payload,
+            ev_instances,
+            cerbo_devices,
+            state,
+            ev_cache,
+        );
+        // Always refresh discovered list onto state when we saw a topic.
+        let Some(snapshot) = Self::merged_snapshot(state, cerbo_devices) else {
+            return;
+        };
+        if applied
+            || snapshot
+                .discovered_water_ev
+                .as_ref()
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
         {
+            emitter.emit(app_handle, &snapshot, false);
+        }
+    }
+
+    /// Handle N/<portal>/acload/<inst>/<path> active-load telemetry.
+    fn handle_acload_message(
+        inst: u32,
+        path: &str,
+        payload: &str,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        emitter: &Arc<StateEmitter>,
+    ) {
+        // Cache under CerboDevices (stable instance key); overlay onto
+        // state.loads / state.load_names so daemon merges cannot rename.
+        let applied = cerbo_devices
+            .lock()
+            .ok()
+            .map(|mut d| {
+                d.sweep_stale();
+                Self::apply_acload_message(&mut d, inst, path, payload)
+            })
+            .unwrap_or(false);
+        if applied {
+            Self::emit_merged_snapshot(state, cerbo_devices, app_handle, emitter);
+        }
+    }
+
+    /// Dispatch a topic under the Cerbo portal namespace (N/...).
+    #[allow(clippy::too_many_arguments)]
+    fn handle_portal_message(
+        topic: &str,
+        payload: &str,
+        retained: bool,
+        water_instances: &Option<(Option<u32>, Option<u32>, Option<u32>)>,
+        ev_instances: &Option<(Option<u32>, Option<u32>)>,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
+        alarms: &Arc<Mutex<HashMap<String, u8>>>,
+        platform_notifs: &Arc<Mutex<HashMap<u32, PlatformNotifSlot>>>,
+        platform_notifs_seen: &Arc<std::sync::atomic::AtomicBool>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        ev_cache: &Arc<Mutex<EvCache>>,
+        emitter: &Arc<StateEmitter>,
+    ) {
+        if topic.contains("/platform/") && topic.contains("/Notifications/") {
             Self::handle_platform_notification_message(
                 topic,
                 payload,
@@ -2261,276 +2366,116 @@ impl MqttClient {
                 cerbo_devices,
                 app_handle,
             );
-        } else if topic.starts_with("N/") && topic.contains("/Alarms/") {
+        } else if topic.contains("/Alarms/") {
             Self::handle_alarm_message(
                 topic,
                 payload,
+                retained,
                 alarms,
                 platform_notifs_seen,
                 cerbo_devices,
                 app_handle,
             );
-        } else if topic == "inverter/console" {
-            let snapshot = {
-                let mut guard = match state.lock() {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
-                let console = guard.console.get_or_insert_with(Vec::new);
-                console.push(payload.to_string());
-                if console.len() > CONSOLE_MAX_LINES {
-                    console.remove(0);
-                }
-                guard.clone()
-            };
-            emitter.emit(app_handle, &snapshot, false);
-        } else if topic.starts_with("N/") && Self::parse_device_topic(topic).is_some() {
-            // Directly discovered GX device value (battery/solarcharger).
-            if let Some((kind, inst, path)) = Self::parse_device_topic(topic) {
-                let applied = cerbo_devices
-                    .lock()
-                    .ok()
-                    .map(|mut d| {
-                        d.sweep_stale();
-                        Self::apply_device_message(&mut d, kind, inst, path, payload)
-                    })
-                    .unwrap_or(false);
-                if applied {
-                    let snapshot = {
-                        let mut guard = match state.lock() {
-                            Ok(g) => g,
-                            Err(_) => return,
-                        };
-                        if let Ok(d) = cerbo_devices.lock() {
-                            Self::apply_cerbo_to_state(&d, &mut guard);
-                        }
-                        guard.clone()
-                    };
-                    emitter.emit(app_handle, &snapshot, false);
-                    if kind == "battery" && Self::is_battery_cell_path(path) {
-                        Self::reemit_platform_notifications_with_cell_detail(
-                            platform_notifs,
-                            cerbo_devices,
-                            app_handle,
-                        );
-                        Self::reemit_alarm_notifications_with_cell_detail(
-                            alarms,
-                            platform_notifs_seen,
-                            cerbo_devices,
-                            app_handle,
-                        );
-                    }
-                }
-            }
-        } else if topic.starts_with("N/") && Self::parse_water_topic(topic).is_some() {
-            // dbus-pump on the GX: N/<portal>/tank/<i>/Level|CustomName|ProductName,
-            // N/<portal>/pump/<i>/State|Mode|CustomName|ProductName.
-            // Always discover every instance; apply Level/State/Mode only for the
-            // active (preferred-if-still-present, else first-found) selection.
-            let Some((kind, inst, path)) = Self::parse_water_topic(topic) else {
-                return;
-            };
-            let discovered = cerbo_devices
-                .lock()
-                .ok()
-                .map(|mut d| {
-                    d.sweep_stale();
-                    Self::apply_named_discovery(&mut d, kind, inst, path, payload);
-                    true
-                })
-                .unwrap_or(false);
-            let mut applied_value = false;
-            if matches!(path, "Level" | "State" | "Mode") {
-                if let Some(value) = Self::parse_cerbo_value(payload) {
-                    let snapshot_prep = {
-                        let d = cerbo_devices.lock().ok();
-                        let (pref_tank, pref_pump, pref_valve) = match water_instances {
-                            Some((t, p, v)) => (*t, *p, *v),
-                            None => (None, None, None),
-                        };
-                        let active_tank = d
-                            .as_ref()
-                            .map(|dev| Self::resolve_active_instance(pref_tank, &dev.tanks))
-                            .unwrap_or(pref_tank);
-                        let active_pump = d
-                            .as_ref()
-                            .map(|dev| Self::resolve_active_instance(pref_pump, &dev.pumps))
-                            .unwrap_or(pref_pump);
-                        let active_valve = d
-                            .as_ref()
-                            .map(|dev| {
-                                // Prefer configured valve; else first pump that is not the active pump.
-                                if let Some(v) = pref_valve {
-                                    if dev.pumps.is_empty() || dev.pumps.contains_key(&v) {
-                                        return Some(v);
-                                    }
-                                }
-                                dev.pumps.keys().copied().find(|i| Some(*i) != active_pump)
-                            })
-                            .unwrap_or(pref_valve);
-                        (active_tank, active_pump, active_valve)
-                    };
-                    let (active_tank, active_pump, active_valve) = snapshot_prep;
-                    let mut guard = match state.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                    match (kind, path, inst) {
-                        ("tank", "Level", i) if Some(i) == active_tank => {
-                            guard.water_level = Some(value);
-                            applied_value = true;
-                        }
-                        ("pump", "State", i) if Some(i) == active_pump => {
-                            guard.pump_switch = Some(value >= 0.5);
-                            applied_value = true;
-                        }
-                        ("pump", "State", i) if Some(i) == active_valve => {
-                            guard.water_valve = Some(value >= 0.5);
-                            applied_value = true;
-                        }
-                        ("pump", "Mode", i) if Some(i) == active_pump => {
-                            guard.water_pump_mode = Some(value as u8);
-                            applied_value = true;
-                        }
-                        ("pump", "Mode", i) if Some(i) == active_valve => {
-                            guard.water_valve_mode = Some(value as u8);
-                            applied_value = true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if discovered || applied_value {
-                let snapshot = {
-                    let mut guard = match state.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                    if let Ok(d) = cerbo_devices.lock() {
-                        Self::apply_cerbo_to_state(&d, &mut guard);
-                    }
-                    guard.clone()
-                };
-                emitter.emit(app_handle, &snapshot, false);
-            }
-        } else if topic.starts_with("N/") && Self::parse_ev_topic(topic).is_some() {
-            // dbus-ev / dbus-evcharger on the GX. Discover every instance;
-            // apply Soc/Power only for the active selection (saved config if
-            // still present among discovered, else first found).
-            let Some((kind, inst, path)) = Self::parse_ev_topic(topic) else {
-                return;
-            };
-            let _ = cerbo_devices.lock().ok().map(|mut d| {
-                d.sweep_stale();
-                Self::apply_named_discovery(&mut d, kind, inst, path, payload);
-            });
-            let mut applied = false;
-            if matches!(path, "Soc" | "Ac/Power") {
-                if let Some(value) = Self::parse_cerbo_value(payload) {
-                    let effective = {
-                        let d = cerbo_devices.lock().ok();
-                        let ev_pref = ev_instances.as_ref().and_then(|(e, _)| *e);
-                        let evc_pref = ev_instances.as_ref().and_then(|(_, c)| *c);
-                        let active_ev = d
-                            .as_ref()
-                            .map(|dev| Self::resolve_active_instance(ev_pref, &dev.evs))
-                            .unwrap_or(ev_pref);
-                        let active_evc = d
-                            .as_ref()
-                            .map(|dev| Self::resolve_active_instance(evc_pref, &dev.evchargers))
-                            .unwrap_or(evc_pref);
-                        Some((active_ev, active_evc))
-                    };
-                    let (mut guard, mut cache) = match (state.lock(), ev_cache.lock()) {
-                        (Ok(g), Ok(c)) => (g, c),
-                        _ => return,
-                    };
-                    applied = Self::apply_ev_message(
-                        &mut guard, &mut cache, kind, inst, path, value, &effective,
-                    )
-                    .is_some();
-                }
-            }
-            // Always refresh discovered list onto state when we saw a topic.
-            let snapshot = {
-                let mut guard = match state.lock() {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
-                if let Ok(d) = cerbo_devices.lock() {
-                    Self::apply_cerbo_to_state(&d, &mut guard);
-                }
-                guard.clone()
-            };
-            if applied
-                || snapshot
-                    .discovered_water_ev
-                    .as_ref()
-                    .map(|v| !v.is_empty())
-                    .unwrap_or(false)
-            {
-                emitter.emit(app_handle, &snapshot, false);
-            }
-        } else if topic.starts_with("N/") && Self::parse_acload_topic(topic).is_some() {
-            // dbus-emporia-vue / Victron acload on the GX:
-            // N/<portal>/acload/<i>/Ac/Power | CustomName | ProductName.
-            // Cache under CerboDevices (stable instance key); overlay onto
-            // state.loads / state.load_names so daemon merges cannot rename.
-            let Some((inst, path)) = Self::parse_acload_topic(topic) else {
-                return;
-            };
-            let applied = cerbo_devices
-                .lock()
-                .ok()
-                .map(|mut d| {
-                    d.sweep_stale();
-                    Self::apply_acload_message(&mut d, inst, path, payload)
-                })
-                .unwrap_or(false);
-            if applied {
-                let snapshot = {
-                    let mut guard = match state.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                    if let Ok(d) = cerbo_devices.lock() {
-                        Self::apply_cerbo_to_state(&d, &mut guard);
-                    }
-                    guard.clone()
-                };
-                emitter.emit(app_handle, &snapshot, false);
-            }
-        } else if camera_topic_matches(topic, camera_topic) {
-            if let Some(ref handle) = app_handle {
-                match parse_camera_mqtt_payload(
-                    topic,
-                    payload,
-                    frigate_base_url,
-                    ring_snapshot_url_template,
-                    ha_entity_states,
-                ) {
-                    Some(CameraMqttAction::StartNotify { agent_name }) => {
-                        let title = format!("{agent_name} camera motion detected");
-                        let _ = handle
-                            .notification()
-                            .builder()
-                            .title(&title)
-                            .body("Motion started")
-                            .show();
-                    }
-                    Some(CameraMqttAction::OpenClip(cam_event)) => {
-                        let title = format!("{} camera motion detected", cam_event.agent_name);
-                        let _ = handle
-                            .notification()
-                            .builder()
-                            .title(&title)
-                            .body("Camera motion clip available")
-                            .show();
-                        let _ = handle.emit("camera-event", cam_event);
-                    }
-                    None => {}
-                }
-            }
+        } else if let Some((kind, inst, path)) = Self::parse_device_topic(topic) {
+            Self::handle_device_message(
+                kind,
+                inst,
+                path,
+                payload,
+                state,
+                app_handle,
+                alarms,
+                platform_notifs,
+                platform_notifs_seen,
+                cerbo_devices,
+                emitter,
+            );
+        } else if let Some((kind, inst, path)) = Self::parse_water_topic(topic) {
+            Self::handle_water_message(
+                kind,
+                inst,
+                path,
+                payload,
+                water_instances,
+                state,
+                app_handle,
+                cerbo_devices,
+                emitter,
+            );
+        } else if let Some((kind, inst, path)) = Self::parse_ev_topic(topic) {
+            Self::handle_ev_message(
+                kind,
+                inst,
+                path,
+                payload,
+                ev_instances,
+                state,
+                app_handle,
+                cerbo_devices,
+                ev_cache,
+                emitter,
+            );
+        } else if let Some((inst, path)) = Self::parse_acload_topic(topic) {
+            Self::handle_acload_message(
+                inst,
+                path,
+                payload,
+                state,
+                app_handle,
+                cerbo_devices,
+                emitter,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_message(
+        topic: &str,
+        payload: &str,
+        retained: bool,
+        state: &Arc<Mutex<InverterState>>,
+        app_handle: &Option<SessionAppHandle>,
+        water_instances: &Option<(Option<u32>, Option<u32>, Option<u32>)>,
+        ev_instances: &Option<(Option<u32>, Option<u32>)>,
+        notifications: &Arc<Mutex<NotificationState>>,
+        alarms: &Arc<Mutex<HashMap<String, u8>>>,
+        platform_notifs: &Arc<Mutex<HashMap<u32, PlatformNotifSlot>>>,
+        platform_notifs_seen: &Arc<std::sync::atomic::AtomicBool>,
+        cerbo_devices: &Arc<Mutex<CerboDevices>>,
+        ev_cache: &Arc<Mutex<EvCache>>,
+        emitter: &Arc<StateEmitter>,
+    ) {
+        if topic == "inverter/state" {
+            Self::handle_state_message(
+                payload,
+                retained,
+                state,
+                app_handle,
+                notifications,
+                cerbo_devices,
+                ev_cache,
+                emitter,
+            );
+        } else if topic == "inverter/setpoint_override" {
+            Self::handle_setpoint_override_message(payload, state, app_handle);
+        } else if topic == "inverter/notifications" {
+            Self::handle_notification_message(topic, payload, app_handle);
+        } else if topic.starts_with("N/") {
+            Self::handle_portal_message(
+                topic,
+                payload,
+                retained,
+                water_instances,
+                ev_instances,
+                state,
+                app_handle,
+                alarms,
+                platform_notifs,
+                platform_notifs_seen,
+                cerbo_devices,
+                ev_cache,
+                emitter,
+            );
         }
     }
 
@@ -2602,7 +2547,7 @@ impl MqttClient {
         platform_notifs: &Arc<Mutex<HashMap<u32, PlatformNotifSlot>>>,
         platform_notifs_seen: &Arc<std::sync::atomic::AtomicBool>,
         cerbo_devices: &Arc<Mutex<CerboDevices>>,
-        app_handle: &Option<tauri::AppHandle>,
+        app_handle: &Option<SessionAppHandle>,
     ) {
         let Some((inst, slot, field)) = Self::parse_platform_notif_topic(topic) else {
             return;
@@ -2625,30 +2570,7 @@ impl MqttClient {
             });
             entry.platform_instance = inst;
             entry.slot = slot;
-            match field {
-                "Description" => entry.description = Self::json_value_string(&json),
-                "DeviceName" => entry.device_name = Self::json_value_string(&json),
-                "Service" => entry.service = Self::json_value_string(&json),
-                "DateTime" => {
-                    let next = Self::json_value_i64(&json);
-                    // New event in a recycled slot — allow the banner again.
-                    if next.is_some() && next != entry.date_time {
-                        entry.user_dismissed = false;
-                    }
-                    entry.date_time = next;
-                }
-                "Type" => entry.notif_type = Self::json_value_i64(&json),
-                "Active" => {
-                    entry.active = Self::json_value_bool(&json);
-                    // Condition cleared — next Active=true is a fresh alarm.
-                    if entry.active == Some(false) {
-                        entry.user_dismissed = false;
-                    }
-                }
-                "Acknowledged" => entry.acknowledged = Self::json_value_bool(&json),
-                "Silenced" => entry.silenced = Self::json_value_bool(&json),
-                _ => {}
-            }
+            entry.apply_field(field, &json);
             entry.clone()
         };
 
@@ -2665,7 +2587,9 @@ impl MqttClient {
         } else {
             let _ = handle.emit(
                 "mqtt-notification-clear",
-                serde_json::json!({ "id": notification.banner_id() }),
+                // Missing description or acknowledgement can also hide a slot;
+                // neither proves that the underlying occurrence ended.
+                serde_json::json!({ "id": notification.banner_id(), "occurrence_ended": false }),
             );
         }
     }
@@ -2685,7 +2609,7 @@ impl MqttClient {
     fn reemit_platform_notifications_with_cell_detail(
         platform_notifs: &Arc<Mutex<HashMap<u32, PlatformNotifSlot>>>,
         cerbo_devices: &Arc<Mutex<CerboDevices>>,
-        app_handle: &Option<tauri::AppHandle>,
+        app_handle: &Option<SessionAppHandle>,
     ) {
         let Some(ref handle) = app_handle else {
             return;
@@ -2711,7 +2635,7 @@ impl MqttClient {
         alarms: &Arc<Mutex<HashMap<String, u8>>>,
         platform_notifs_seen: &Arc<std::sync::atomic::AtomicBool>,
         cerbo_devices: &Arc<Mutex<CerboDevices>>,
-        app_handle: &Option<tauri::AppHandle>,
+        app_handle: &Option<SessionAppHandle>,
     ) {
         if platform_notifs_seen.load(std::sync::atomic::Ordering::Relaxed) {
             return;
@@ -2768,7 +2692,8 @@ impl MqttClient {
                     title,
                     body,
                     source: "victron".to_string(),
-                    ts: Utc::now().to_rfc3339(),
+                    // Raw Alarms/* carries a value, not the event's DateTime.
+                    ts: String::new(),
                 },
             );
         }
@@ -2857,22 +2782,48 @@ impl MqttClient {
             "battery" => devices
                 .batteries
                 .get(&inst)
-                .and_then(|e| e.data.display_name().map(|s| s.to_string())),
+                .and_then(|e| e.data.display_name().map(str::to_string)),
             "solarcharger" => devices
                 .chargers
                 .get(&inst)
-                .and_then(|e| e.data.display_name().map(|s| s.to_string())),
+                .and_then(|e| e.data.display_name().map(str::to_string)),
             "pvinverter" => devices
                 .pv_inverters
                 .get(&inst)
-                .and_then(|e| e.data.display_name().map(|s| s.to_string())),
+                .and_then(|e| e.data.display_name().map(str::to_string)),
             "acload" => devices
                 .acloads
                 .get(&inst)
-                .and_then(|e| e.data.display_name().map(|s| s.to_string())),
+                .and_then(|e| e.data.display_name().map(str::to_string)),
             "vebus" => Some(format!("VE.Bus {inst}")),
             other => Some(format!("{other} {inst}")),
         }
+    }
+
+    fn raw_alarm_observation(payload: &str, retained: bool) -> (u8, bool) {
+        let value = serde_json::from_str::<serde_json::Value>(payload)
+            .ok()
+            .and_then(|v| v.get("value").and_then(|x| x.as_u64()));
+        // Preserve banner handling, but only an explicit live zero proves an
+        // occurrence ended. Malformed/unknown/retained data is visibility-only.
+        (value.unwrap_or(0) as u8, !retained && value == Some(0))
+    }
+
+    /// Decide which raw observations reach the notification emitter. Numeric
+    /// equality cannot suppress newly confirmed resolution after unknown or
+    /// retained data, or the initial zero of a replacement connection.
+    fn update_raw_alarm(
+        topic: &str,
+        payload: &str,
+        retained: bool,
+        alarms: &Arc<Mutex<HashMap<String, u8>>>,
+    ) -> Option<(u8, bool)> {
+        let (value, occurrence_ended) = Self::raw_alarm_observation(payload, retained);
+        let mut map = alarms.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = map.entry(topic.to_string()).or_insert(0);
+        let previous = *entry;
+        *entry = value;
+        (previous != value || occurrence_ended).then_some((value, occurrence_ended))
     }
 
     /// Track a Victron alarm topic (fallback when platform Notifications unavailable).
@@ -2880,34 +2831,21 @@ impl MqttClient {
     fn handle_alarm_message(
         topic: &str,
         payload: &str,
+        retained: bool,
         alarms: &Arc<Mutex<HashMap<String, u8>>>,
         platform_notifs_seen: &Arc<std::sync::atomic::AtomicBool>,
         cerbo_devices: &Arc<Mutex<CerboDevices>>,
-        app_handle: &Option<tauri::AppHandle>,
+        app_handle: &Option<SessionAppHandle>,
     ) {
         if platform_notifs_seen.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
 
-        let value = serde_json::from_str::<serde_json::Value>(payload)
-            .ok()
-            .and_then(|v| v.get("value").and_then(|x| x.as_u64()))
-            .unwrap_or(0) as u8;
-
-        let prev = {
-            let mut map = match alarms.lock() {
-                Ok(g) => g,
-                Err(e) => e.into_inner(),
-            };
-            let entry = map.entry(topic.to_string()).or_insert(0);
-            let prev = *entry;
-            *entry = value;
-            prev
-        };
-
-        if prev == value {
+        let Some((value, occurrence_ended)) =
+            Self::update_raw_alarm(topic, payload, retained, alarms)
+        else {
             return;
-        }
+        };
 
         let (service, instance, alarm_name) = match Self::parse_alarm_topic(topic) {
             Some(t) => t,
@@ -2943,38 +2881,360 @@ impl MqttClient {
                         title,
                         body,
                         source: "victron".to_string(),
-                        ts: Utc::now().to_rfc3339(),
+                        // Retained raw alarm values have no event timestamp.
+                        ts: String::new(),
                     },
                 );
             } else {
-                let _ = handle.emit("mqtt-notification-clear", serde_json::json!({ "id": id }));
+                let _ = handle.emit(
+                    "mqtt-notification-clear",
+                    serde_json::json!({ "id": id, "occurrence_ended": occurrence_ended }),
+                );
             }
         }
     }
 
-    /// Display name for a load in notifications: HA friendly name when available,
-    /// otherwise the raw load key.
-    fn load_display_name(
-        load: &str,
-        ha_entity_states: &Option<Arc<Mutex<HashMap<String, HaEntityEntry>>>>,
-    ) -> String {
-        if let Some(states) = ha_entity_states {
-            if let Ok(guard) = states.lock() {
-                if let Some(name) = load_friendly_name(load, &guard) {
-                    return name;
-                }
+    /// Merge daemon live power fields unless Cerbo MQTT owns the tile.
+    fn merge_power_fields(
+        new_state: &mut InverterState,
+        raw: &mut RawInverterState,
+        cerbo: &CerboOwnership,
+    ) {
+        // Never merge gt/g1/g2, tt/t1/t2, or battery_soc from daemon —
+        // treat inverter-control as not providing them (Cerbo only).
+        if !cerbo.owns_solar {
+            merge_opt(&mut new_state.solar_total, &mut raw.solar_total);
+        }
+        // Battery power/V/A: shunt-gated daemon fallback. SoC never from daemon.
+        if !cerbo.has_shunt {
+            merge_opt(&mut new_state.battery_power, &mut raw.battery_power);
+            merge_opt(&mut new_state.battery_voltage, &mut raw.battery_voltage);
+            merge_opt(&mut new_state.battery_current, &mut raw.battery_current);
+        }
+        if !cerbo.owns_vebus_mode {
+            merge_opt(&mut new_state.setpoint, &mut raw.setpoint);
+            merge_opt(&mut new_state.inverter_state, &mut raw.inverter_state);
+        }
+    }
+
+    /// Merge the daemon's grid and backup-selection fields.
+    fn merge_grid_fields(new_state: &mut InverterState, raw: &mut RawInverterState) {
+        // The daemon identifies the explicitly selected backup. Ordinary
+        // AC loads must never be inferred to be whole-house grid meters.
+        if let Some(backup) = raw.grid_backup.take() {
+            if backup.is_none() {
+                new_state.grid_using_backup = Some(false);
+            }
+            new_state.grid_backup = backup;
+            new_state.grid_backup_observed_at = Some(utc_time::unix_seconds_now());
+        }
+        merge_opt(&mut new_state.grid_using_backup, &mut raw.grid_using_backup);
+        merge_opt(
+            &mut new_state.grid_control_valid,
+            &mut raw.grid_control_valid,
+        );
+        if let Some(reason) = raw.grid_control_reason.take() {
+            new_state.grid_control_reason = reason;
+        }
+        if let Some(source) = raw.grid_control_source.take() {
+            new_state.grid_control_source = source;
+        }
+        if let Some(reason) = raw.grid_primary_reason.take() {
+            new_state.grid_primary_reason = reason;
+        }
+    }
+
+    /// Merge connection, version and flag fields published by the daemon.
+    fn merge_status_fields(
+        new_state: &mut InverterState,
+        raw: &mut RawInverterState,
+        cerbo: &CerboOwnership,
+    ) {
+        merge_opt(&mut new_state.version, &mut raw.version);
+        merge_opt(&mut new_state.dashboard_version, &mut raw.dashboard_version);
+        merge_opt(&mut new_state.uptime, &mut raw.uptime);
+        merge_opt(&mut new_state.ha_connected, &mut raw.ha_connected);
+        merge_opt(
+            &mut new_state.ha_direct_connected,
+            &mut raw.ha_direct_connected,
+        );
+        if let Some(mode) = raw.ess_mode.take() {
+            new_state.ess_mode = Some(mode);
+            new_state.ess_mode_observed_at =
+                (!raw.ess_mode_retained).then(utc_time::unix_seconds_now);
+        }
+        if !cerbo.owns_chargers {
+            merge_opt(&mut new_state.mppt_individual, &mut raw.mppt_individual);
+        }
+        // Bool coercions — keep existing if incoming is None
+        if let Some(value) = raw.dry_run.take() {
+            new_state.dry_run = Some(coerce_bool(&value));
+        }
+        // Map coercions
+        if let Some(map) = raw.booleans.take() {
+            new_state.booleans = Some(
+                map.into_iter()
+                    .filter_map(|(key, value)| {
+                        crate::inverter_control::control_bool(&value).map(|flag| {
+                            let canonical = crate::inverter_control::flag_key(&key)
+                                .unwrap_or(&key)
+                                .to_owned();
+                            (canonical, flag)
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        merge_opt(&mut new_state.features, &mut raw.features);
+    }
+
+    /// Merge dashboard configuration blocks published by the daemon.
+    fn merge_config_fields(new_state: &mut InverterState, raw: &mut RawInverterState) {
+        merge_opt(&mut new_state.ui_config, &mut raw.ui_config);
+        merge_opt(&mut new_state.daily_stats, &mut raw.daily_stats);
+        merge_opt(&mut new_state.solar_forecast, &mut raw.solar_forecast);
+        // EV + water come ONLY from Cerbo MQTT handlers (apply_ev_message /
+        // tank+pump). Do NOT merge daemon values — they overwrite live tiles.
+        // Washer/dryer/dishwasher: UI reads HA entities only — skip daemon.
+        merge_opt(&mut new_state.latest_version, &mut raw.latest_version);
+    }
+
+    /// Merge device collections and derived totals unless Cerbo owns them.
+    fn merge_collection_fields(
+        new_state: &mut InverterState,
+        raw: &mut RawInverterState,
+        cerbo: &CerboOwnership,
+    ) {
+        // Collection fields — Cerbo device maps win when discovered.
+        if !cerbo.owns_chargers {
+            merge_opt(&mut new_state.mppt_chargers, &mut raw.mppt_chargers);
+        }
+        if !cerbo.owns_pv {
+            merge_opt(&mut new_state.pv_inverters, &mut raw.pv_inverters);
+            merge_opt(
+                &mut new_state.pv_inverter_individual,
+                &mut raw.pv_inverter_individual,
+            );
+        }
+        if !cerbo.owns_batteries {
+            merge_opt(&mut new_state.batteries, &mut raw.batteries);
+        }
+        // Active loads: Cerbo acload services own the map (instance-keyed +
+        // load_names). Daemon loads are often name-keyed and would replace the
+        // Cerbo map on every inverter/state → UI flickers ids ↔ names.
+        if !cerbo.has_acloads {
+            merge_opt(&mut new_state.loads, &mut raw.loads);
+        }
+        // mppt_total from daemon mppt_individual only when Cerbo has no chargers.
+        // Otherwise apply_cerbo_to_state owns mppt_total / solar_total.
+        if !cerbo.owns_chargers {
+            new_state.mppt_total = new_state.mppt_individual.as_ref().map(|v| v.iter().sum());
+        }
+    }
+
+    /// Emit a persistent banner plus OS notification for a local alert.
+    fn emit_local_alert(
+        app_handle: &Option<SessionAppHandle>,
+        id: &str,
+        title: &str,
+        body: &str,
+        collected: &mut Vec<(String, String)>,
+    ) {
+        collected.push((title.to_string(), body.to_string()));
+        // Also send as persistent banner
+        if let Some(handle) = app_handle {
+            let _ = handle.emit(
+                "mqtt-notification",
+                MqttNotification {
+                    id: id.to_string(),
+                    level: "alarm".to_string(),
+                    title: title.to_string(),
+                    body: body.to_string(),
+                    source: "system".to_string(),
+                    ts: utc_time::rfc3339_now(),
+                },
+            );
+        }
+    }
+
+    /// Alert on every load drawing more than the configured threshold.
+    fn check_high_load_alerts(
+        state: &InverterState,
+        alert_state: &mut NotificationState,
+        app_handle: &Option<SessionAppHandle>,
+        collected: &mut Vec<(String, String)>,
+    ) {
+        let Some(loads) = state.loads.as_ref() else {
+            return;
+        };
+        let mut active_loads = std::collections::HashSet::new();
+        for (name, power) in loads {
+            if *power <= THRESHOLD_LOAD_W {
+                continue;
+            }
+            active_loads.insert(name.clone());
+            let alert = alert_state
+                .high_load
+                .entry(name.clone())
+                .or_insert_with(AlertState::new);
+            if alert.should_alert() {
+                let display_name = state
+                    .load_names
+                    .as_ref()
+                    .and_then(|m| m.get(name).cloned())
+                    .unwrap_or_else(|| name.clone());
+                Self::emit_local_alert(
+                    app_handle,
+                    "high-load",
+                    "High Load",
+                    &format!("{}: {}", display_name, fmt_watts(*power)),
+                    collected,
+                );
             }
         }
-        load.to_string()
+        alert_state
+            .high_load
+            .retain(|name, _| active_loads.contains(name));
+    }
+
+    /// Alert while grid consumption stays above the configured threshold.
+    fn check_high_consumption_alert(
+        state: &InverterState,
+        alert_state: &mut NotificationState,
+        app_handle: &Option<SessionAppHandle>,
+        collected: &mut Vec<(String, String)>,
+    ) {
+        let Some(tt) = state.tt else {
+            return;
+        };
+        if tt <= THRESHOLD_CONSUMPTION_W {
+            alert_state.high_consumption.check_resolved();
+            return;
+        }
+        if alert_state.high_consumption.should_alert() {
+            Self::emit_local_alert(
+                app_handle,
+                "high-consumption",
+                "High Consumption",
+                &format!("Consumption: {}", fmt_watts(tt)),
+                collected,
+            );
+        }
+    }
+
+    /// Alert while the water tank stays below the configured level.
+    fn check_low_water_alert(
+        state: &InverterState,
+        alert_state: &mut NotificationState,
+        app_handle: &Option<SessionAppHandle>,
+        collected: &mut Vec<(String, String)>,
+    ) {
+        let Some(water_level) = state.water_level else {
+            return;
+        };
+        if water_level >= THRESHOLD_WATER_CM {
+            alert_state.low_water.check_resolved();
+            return;
+        }
+        if alert_state.low_water.should_alert_value(water_level) {
+            Self::emit_local_alert(
+                app_handle,
+                "low-water",
+                "Low Water",
+                &format!("Water level: {} cm", water_level),
+                collected,
+            );
+        }
+    }
+
+    /// Alert while solar production stays above the configured threshold.
+    fn check_high_solar_alert(
+        state: &InverterState,
+        alert_state: &mut NotificationState,
+        app_handle: &Option<SessionAppHandle>,
+        collected: &mut Vec<(String, String)>,
+    ) {
+        let Some(solar_total) = state.solar_total else {
+            return;
+        };
+        if solar_total <= THRESHOLD_SOLAR_W {
+            alert_state.high_solar.check_resolved();
+            return;
+        }
+        if alert_state.high_solar.should_alert() {
+            Self::emit_local_alert(
+                app_handle,
+                "high-solar",
+                "High Solar",
+                &format!("Solar: {}", fmt_watts(solar_total)),
+                collected,
+            );
+        }
+    }
+
+    /// Run threshold alerts and fan them out to the OS and the UI.
+    fn run_alert_checks(
+        state: &InverterState,
+        notifications: &Arc<Mutex<NotificationState>>,
+        app_handle: &Option<SessionAppHandle>,
+    ) {
+        // Skip alert/notification processing when window hidden (CPU/battery optimization)
+        let hidden =
+            crate::app_visibility::WINDOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
+        if hidden {
+            return;
+        }
+
+        let mut alert_notifications: Vec<(String, String)> = Vec::new();
+        if let Ok(mut alert_state) = notifications.lock() {
+            Self::check_high_load_alerts(
+                state,
+                &mut alert_state,
+                app_handle,
+                &mut alert_notifications,
+            );
+            Self::check_high_consumption_alert(
+                state,
+                &mut alert_state,
+                app_handle,
+                &mut alert_notifications,
+            );
+            Self::check_low_water_alert(
+                state,
+                &mut alert_state,
+                app_handle,
+                &mut alert_notifications,
+            );
+            Self::check_high_solar_alert(
+                state,
+                &mut alert_state,
+                app_handle,
+                &mut alert_notifications,
+            );
+        }
+
+        if let Some(handle) = app_handle {
+            for (title, body) in &alert_notifications {
+                let _ = handle
+                    .notification()
+                    .builder()
+                    .title(title)
+                    .body(body)
+                    .show();
+                let _ = handle.emit(
+                    "notification",
+                    serde_json::json!({ "title": title, "body": body }),
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn process_state_update(
-        raw: RawInverterState,
+        mut raw: RawInverterState,
         state: Arc<Mutex<InverterState>>,
-        app_handle: Option<tauri::AppHandle>,
+        app_handle: Option<SessionAppHandle>,
         notifications: Arc<Mutex<NotificationState>>,
-        ha_entity_states: Option<Arc<Mutex<HashMap<String, HaEntityEntry>>>>,
         cerbo_devices: Option<Arc<Mutex<CerboDevices>>>,
         ev_cache: Arc<Mutex<EvCache>>,
         emitter: &Arc<StateEmitter>,
@@ -2983,275 +3243,29 @@ impl MqttClient {
         // present in the incoming payload. Prevents transient `None` values
         // from wiping valid data during partial MQTT messages.
         let mut new_state = {
-            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.clone()
         };
 
-        // Merge numeric scalars — keep existing if incoming is None
-        macro_rules! merge_opt {
-            ($field:ident, $val:expr) => {
-                if $val.is_some() {
-                    new_state.$field = $val;
-                }
-            };
-        }
-
         // Snapshot which Cerbo maps already own live tiles so daemon
         // zeros/partials cannot clobber them (same pattern as EV / shunt).
-        // gt/tt/soc are never taken from daemon — Cerbo apply_cerbo_to_state
-        // owns those tiles (systemcalc + voltage_soc) whether or not owns_* yet.
-        let cerbo_flags = cerbo_devices.as_ref().and_then(|c| {
-            c.lock().ok().map(|d| {
-                (
-                    d.has_shunt(),
-                    d.owns_vebus_mode(),
-                    d.owns_chargers(),
-                    d.owns_pv(),
-                    d.owns_batteries(),
-                    d.owns_solar(),
-                    !d.acloads.is_empty(),
-                )
-            })
-        });
-        let (
-            cerbo_has_shunt,
-            cerbo_owns_vebus_mode,
-            cerbo_owns_chargers,
-            cerbo_owns_pv,
-            cerbo_owns_batteries,
-            cerbo_owns_solar,
-            cerbo_has_acloads,
-        ) = cerbo_flags.unwrap_or((false, false, false, false, false, false, false));
+        let cerbo = CerboOwnership::detect(cerbo_devices.as_ref());
 
-        // Never merge gt/g1/g2, tt/t1/t2, or battery_soc from daemon —
-        // treat inverter-control as not providing them (Cerbo only).
-        if !cerbo_owns_solar {
-            merge_opt!(solar_total, raw.solar_total);
-        }
-        // Battery power/V/A: shunt-gated daemon fallback. SoC never from daemon.
-        if !cerbo_has_shunt {
-            merge_opt!(battery_power, raw.battery_power);
-            merge_opt!(battery_voltage, raw.battery_voltage);
-            merge_opt!(battery_current, raw.battery_current);
-        }
-        if !cerbo_owns_vebus_mode {
-            merge_opt!(setpoint, raw.setpoint);
-            merge_opt!(inverter_state, raw.inverter_state);
-        }
-        merge_opt!(version, raw.version);
-        merge_opt!(dashboard_version, raw.dashboard_version);
-        merge_opt!(uptime, raw.uptime);
-        merge_opt!(ha_connected, raw.ha_connected);
-        merge_opt!(ha_direct_connected, raw.ha_direct_connected);
-        merge_opt!(ess_mode, raw.ess_mode);
-        if !cerbo_owns_chargers {
-            merge_opt!(mppt_individual, raw.mppt_individual);
-        }
-        merge_opt!(ui_config, raw.ui_config);
-        merge_opt!(daily_stats, raw.daily_stats);
-        merge_opt!(solar_forecast, raw.solar_forecast);
-        // EV + water come ONLY from Cerbo MQTT handlers (apply_ev_message /
-        // tank+pump). Do NOT merge daemon values — they overwrite live tiles.
-        // Washer/dryer/dishwasher: UI reads HA entities only — skip daemon.
-        merge_opt!(latest_version, raw.latest_version);
-
-        // Bool coercions — keep existing if incoming is None
-        if let Some(ref v) = raw.dry_run {
-            new_state.dry_run = Some(coerce_bool(v));
-        }
-
-        // Map coercions
-        if let Some(map) = raw.booleans {
-            new_state.booleans = Some(map.into_iter().map(|(k, v)| (k, coerce_bool(&v))).collect());
-        }
-        merge_opt!(features, raw.features);
-
-        // Collection fields — Cerbo device maps win when discovered.
-        if !cerbo_owns_chargers {
-            merge_opt!(mppt_chargers, raw.mppt_chargers);
-        }
-        if !cerbo_owns_pv {
-            merge_opt!(pv_inverters, raw.pv_inverters);
-            merge_opt!(pv_inverter_individual, raw.pv_inverter_individual);
-        }
-        if !cerbo_owns_batteries {
-            merge_opt!(batteries, raw.batteries);
-        }
-        // Active loads: Cerbo acload services own the map (instance-keyed +
-        // load_names). Daemon loads are often name-keyed and would replace the
-        // Cerbo map on every inverter/state → UI flickers ids ↔ names.
-        if !cerbo_has_acloads {
-            merge_opt!(loads, raw.loads);
-        }
-
-        // mppt_total from daemon mppt_individual only when Cerbo has no chargers.
-        // Otherwise apply_cerbo_to_state owns mppt_total / solar_total.
-        if !cerbo_owns_chargers {
-            new_state.mppt_total = new_state.mppt_individual.as_ref().map(|v| v.iter().sum());
-        }
-
-        // Console: append new lines, cap at max
-        if let Some(new_lines) = raw.console {
-            let console = new_state.console.get_or_insert_with(Vec::new);
-            console.extend(new_lines);
-            if console.len() > CONSOLE_MAX_LINES {
-                let drain = console.len() - CONSOLE_MAX_LINES;
-                console.drain(..drain);
-            }
-        }
+        Self::merge_power_fields(&mut new_state, &mut raw, &cerbo);
+        Self::merge_grid_fields(&mut new_state, &mut raw);
+        Self::merge_status_fields(&mut new_state, &mut raw, &cerbo);
+        Self::merge_config_fields(&mut new_state, &mut raw);
+        Self::merge_collection_fields(&mut new_state, &mut raw, &cerbo);
 
         // GX-discovered devices win over daemon arrays (see
         // apply_cerbo_to_state) so batteries/MPPTs survive daemon outages.
-        if let Some(cerbo) = cerbo_devices.as_ref() {
-            if let Ok(d) = cerbo.lock() {
+        if let Some(cerbo_devices) = cerbo_devices.as_ref() {
+            if let Ok(d) = cerbo_devices.lock() {
                 Self::apply_cerbo_to_state(&d, &mut new_state);
             }
         }
 
-        // Skip alert/notification processing when window hidden (CPU/battery optimization)
-        let hidden = crate::ha_api::WINDOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
-
-        if !hidden {
-            let mut alert_notifications: Vec<(String, String)> = Vec::new();
-            if let Ok(mut alert_state) = notifications.lock() {
-                let mut active_loads = std::collections::HashSet::new();
-                if let Some(ref loads) = new_state.loads {
-                    for (name, power) in loads {
-                        if *power > THRESHOLD_LOAD_W {
-                            active_loads.insert(name.clone());
-                            let alert = alert_state
-                                .high_load
-                                .entry(name.clone())
-                                .or_insert_with(AlertState::new);
-                            if alert.should_alert() {
-                                let display_name = new_state
-                                    .load_names
-                                    .as_ref()
-                                    .and_then(|m| m.get(name).cloned())
-                                    .unwrap_or_else(|| {
-                                        Self::load_display_name(name, &ha_entity_states)
-                                    });
-                                let title = "High Load".to_string();
-                                let body = format!("{}: {}", display_name, fmt_watts(*power));
-                                alert_notifications.push((title.clone(), body.clone()));
-                                // Also send as persistent banner
-                                if let Some(ref handle) = app_handle {
-                                    let alert_id = "high-load".to_string();
-                                    let _ = handle.emit(
-                                        "mqtt-notification",
-                                        MqttNotification {
-                                            id: alert_id,
-                                            level: "alarm".to_string(),
-                                            title: title.clone(),
-                                            body: body.clone(),
-                                            source: "system".to_string(),
-                                            ts: Utc::now().to_rfc3339(),
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    alert_state
-                        .high_load
-                        .retain(|name, _| active_loads.contains(name));
-                }
-
-                if let Some(tt) = new_state.tt {
-                    if tt > THRESHOLD_CONSUMPTION_W {
-                        if alert_state.high_consumption.should_alert() {
-                            let title = "High Consumption".to_string();
-                            let body = format!("Consumption: {}", fmt_watts(tt));
-                            alert_notifications.push((title.clone(), body.clone()));
-                            // Also send as persistent banner
-                            if let Some(ref handle) = app_handle {
-                                let alert_id = "high-consumption".to_string();
-                                let _ = handle.emit(
-                                    "mqtt-notification",
-                                    MqttNotification {
-                                        id: alert_id,
-                                        level: "alarm".to_string(),
-                                        title: title.clone(),
-                                        body: body.clone(),
-                                        source: "system".to_string(),
-                                        ts: Utc::now().to_rfc3339(),
-                                    },
-                                );
-                            }
-                        }
-                    } else {
-                        alert_state.high_consumption.check_resolved();
-                    }
-                }
-                if let Some(wl) = new_state.water_level {
-                    if wl < THRESHOLD_WATER_CM {
-                        if alert_state.low_water.should_alert_value(wl) {
-                            let title = "Low Water".to_string();
-                            let body = format!("Water level: {} cm", wl);
-                            alert_notifications.push((title.clone(), body.clone()));
-                            // Also send as persistent banner
-                            if let Some(ref handle) = app_handle {
-                                let alert_id = "low-water".to_string();
-                                let _ = handle.emit(
-                                    "mqtt-notification",
-                                    MqttNotification {
-                                        id: alert_id,
-                                        level: "alarm".to_string(),
-                                        title: title.clone(),
-                                        body: body.clone(),
-                                        source: "system".to_string(),
-                                        ts: Utc::now().to_rfc3339(),
-                                    },
-                                );
-                            }
-                        }
-                    } else {
-                        alert_state.low_water.check_resolved();
-                    }
-                }
-                if let Some(st) = new_state.solar_total {
-                    if st > THRESHOLD_SOLAR_W {
-                        if alert_state.high_solar.should_alert() {
-                            let title = "High Solar".to_string();
-                            let body = format!("Solar: {}", fmt_watts(st));
-                            alert_notifications.push((title.clone(), body.clone()));
-                            // Also send as persistent banner
-                            if let Some(ref handle) = app_handle {
-                                let alert_id = "high-solar".to_string();
-                                let _ = handle.emit(
-                                    "mqtt-notification",
-                                    MqttNotification {
-                                        id: alert_id,
-                                        level: "alarm".to_string(),
-                                        title: title.clone(),
-                                        body: body.clone(),
-                                        source: "system".to_string(),
-                                        ts: Utc::now().to_rfc3339(),
-                                    },
-                                );
-                            }
-                        }
-                    } else {
-                        alert_state.high_solar.check_resolved();
-                    }
-                }
-            }
-
-            if let Some(ref handle) = app_handle {
-                for (title, body) in &alert_notifications {
-                    let _ = handle
-                        .notification()
-                        .builder()
-                        .title(title)
-                        .body(body)
-                        .show();
-                    let _ = handle.emit(
-                        "notification",
-                        serde_json::json!({ "title": title, "body": body }),
-                    );
-                }
-            }
-        }
+        Self::run_alert_checks(&new_state, &notifications, &app_handle);
 
         // Restore EV fields/presence BEFORE emitting so the UI never sees
         // the pre-restore state (no flash/blink on HA poll interval).
@@ -3303,7 +3317,11 @@ impl MqttClient {
         }
         if let Some(ref handle) = self.app_handle {
             let id = format!("victron-platform-{}-{}", platform_instance, slot);
-            let _ = handle.emit("mqtt-notification-clear", serde_json::json!({ "id": id }));
+            // Local dismissal hides the banner before remote acknowledgement.
+            let _ = handle.emit(
+                "mqtt-notification-clear",
+                serde_json::json!({ "id": id, "occurrence_ended": false }),
+            );
         }
 
         let portal = {
@@ -3333,7 +3351,7 @@ impl MqttClient {
                 "W/{}/platform/{}/Notifications/{}/{}",
                 portal, platform_instance, slot, field
             );
-            if let Err(e) = client.publish(&topic, QoS::AtLeastOnce, false, payload) {
+            if let Err(e) = client.publish(&topic, payload, PublishOptions::at_least_once()) {
                 log::warn!("Cerbo per-slot ack publish {field} failed: {e}");
             }
         }
@@ -3342,7 +3360,7 @@ impl MqttClient {
             portal, platform_instance
         );
         client
-            .publish(ack_all, QoS::AtLeastOnce, false, payload)
+            .publish(ack_all, payload, PublishOptions::at_least_once())
             .map_err(|e| format!("Cerbo AcknowledgeAll publish failed: {e}"))?;
         Ok(())
     }
@@ -3393,16 +3411,65 @@ impl MqttClient {
         let topic = Self::water_mode_write_topic(&portal, instance);
         let payload = serde_json::json!({ "value": mode }).to_string();
         client
-            .publish(topic, QoS::AtLeastOnce, false, payload)
+            .publish(topic, payload, PublishOptions::at_least_once())
             .map_err(|e| format!("Cerbo water Mode publish failed: {e}"))?;
         Ok(())
+    }
+
+    pub fn setpoint_override_status(&self) -> Option<SetpointOverrideStatus> {
+        if self.shutdown.is_stopped() {
+            return None;
+        }
+        self.state.lock().ok()?.setpoint_override.clone()
+    }
+
+    /// A single explicit command; inverter-control owns all periodic writes.
+    pub fn request_setpoint_override(
+        &self,
+        value: Option<i32>,
+        request_id: &str,
+        expected_session: &str,
+    ) -> Result<(), String> {
+        self.override_session(expected_session)?;
+        if self.setpoint_override_status().is_none() {
+            return Err("Waiting for inverter-control override support on Cerbo".into());
+        }
+        let slot = self.client.lock().map_err(|e| e.to_string())?;
+        let client = slot.as_ref().ok_or("Cerbo MQTT is not connected")?;
+        client
+            .try_publish(
+                "inverter/cmd/setpoint_override",
+                serde_json::json!({"value": value, "request_id": request_id}).to_string(),
+                PublishOptions::at_most_once(),
+            )
+            .map_err(|e| format!("Could not send setpoint override: {e}"))
     }
 
     pub fn publish_command(
         &self,
         action: &str,
-        payload: serde_json::Value,
+        mut payload: serde_json::Value,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if action == "set_ess_mode" {
+            crate::inverter_control::validate_ess_selection(&payload)?;
+            let state = self
+                .state
+                .lock()
+                .map_err(|e| format!("Internal error: {e}"))?;
+            let now = utc_time::unix_seconds_now();
+            if state
+                .ess_mode
+                .as_ref()
+                .and_then(|mode| mode.selection_supported)
+                != Some(true)
+                || !state
+                    .ess_mode_observed_at
+                    .is_some_and(|at| (0.0..=30.0).contains(&(now - at)))
+            {
+                return Err("Update inverter-control or wait for fresh ESS telemetry".into());
+            }
+        }
+        crate::inverter_control::prepare_command(action, &mut payload, |key| self.flag_state(key));
         let guard = self
             .client
             .lock()
@@ -3414,7 +3481,16 @@ impl MqttClient {
         } else {
             serde_json::to_string(&payload)?
         };
-        client.publish(topic, QoS::AtLeastOnce, false, payload_str)?;
+        let qos = if action == "set_ess_mode" {
+            QoS::AtMostOnce
+        } else {
+            QoS::AtLeastOnce
+        };
+        if action == "set_ess_mode" {
+            client.try_publish(topic, payload_str, PublishOptions::new(qos))?;
+        } else {
+            client.publish(topic, payload_str, PublishOptions::new(qos))?;
+        }
         Ok(())
     }
 }
@@ -3423,21 +3499,171 @@ impl MqttClient {
 mod tests {
     use super::*;
 
-    fn entry(friendly_name: &str) -> HaEntityEntry {
-        HaEntityEntry {
-            state: "on".to_string(),
-            attributes: Some(serde_json::json!({ "friendly_name": friendly_name })),
+    #[test]
+    fn ess_selection_rejects_unsupported_stale_and_forged_telemetry() {
+        let client = MqttClient::new("localhost".into(), 1883, None, None, "ess-test".into());
+        let body = serde_json::json!({"mode":"off","request_id":"a"});
+        for age in [None, Some(31.0), Some(-5.0)] {
+            let mut state = client.state.lock().unwrap();
+            state.ess_mode = Some(EssMode {
+                selection_supported: Some(true),
+                ..Default::default()
+            });
+            state.ess_mode_observed_at = age.map(|age| utc_time::unix_seconds_now() - age);
+            drop(state);
+            assert!(client
+                .publish_command("set_ess_mode", body.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("fresh ESS"));
+        }
+        let mut forged_json = serde_json::to_value(InverterState::default()).unwrap();
+        forged_json["ess_mode_observed_at"] = serde_json::json!(99999999999.0);
+        let forged: InverterState = serde_json::from_value(forged_json).unwrap();
+        assert!(forged.ess_mode_observed_at.is_none());
+        assert!(client
+            .publish_command("set_ess_mode", serde_json::json!({}))
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid ESS"));
+    }
+
+    #[test]
+    fn retained_ess_status_is_display_only_and_cannot_enable_commands() {
+        let client = MqttClient::new("localhost".into(), 1883, None, None, "ess-test".into());
+        for retained in [false, true] {
+            MqttClient::process_state_update(
+                RawInverterState {
+                    ess_mode: Some(EssMode {
+                        selected: Some("external_control".into()),
+                        selection_supported: Some(true),
+                        ..Default::default()
+                    }),
+                    ess_mode_retained: retained,
+                    ..Default::default()
+                },
+                client.state.clone(),
+                None,
+                empty_notifications(),
+                None,
+                Arc::new(Mutex::new(EvCache::default())),
+                &Arc::new(StateEmitter::new(true)),
+            );
+            let state = client.state.lock().unwrap();
+            assert_eq!(state.ess_mode_observed_at.is_some(), !retained);
+            assert_eq!(
+                state.ess_mode.as_ref().unwrap().selected.as_deref(),
+                Some("external_control")
+            );
         }
     }
 
-    fn states() -> HashMap<String, HaEntityEntry> {
-        let mut map = HashMap::new();
-        map.insert("sensor.stove_power".to_string(), entry("Stove Power"));
-        map.insert("switch.stove".to_string(), entry("Stove"));
-        map.insert("sensor.washer_power_estimate".to_string(), entry("Washer"));
-        map.insert("binary_sensor.dryer_running".to_string(), entry("Dryer"));
-        map.insert("switch.shutoff_valve".to_string(), entry("Shutoff Valve"));
-        map
+    #[test]
+    fn grid_daily_energy_survives_mqtt_and_gateway_and_clears_with_old_snapshots() {
+        let client = MqttClient::new("localhost".into(), 1883, None, None, "grid-day-test".into());
+        let energy = serde_json::json!({
+            "date":"2026-09-29", "time_zone":"America/Los_Angeles",
+            "import_kwh":12.34, "export_kwh":0.0,
+            "observed_at":1790697600.0, "started_at":1790665200.0,
+            "complete":true, "status":"complete", "reason":null,
+            "source":{"service":"com.victronenergy.grid.example",
+                "device_instance":40, "serial":"TEST-METER"}
+        });
+        // Invalid optional telemetry is assessed by the frontend; it must not
+        // discard unrelated solar/battery statistics during native decoding.
+        for value in [Some(energy), Some(serde_json::json!("invalid")), None] {
+            let mut daily = serde_json::json!({"produced_today":7.5, "grid_kwh":null});
+            if let Some(value) = &value {
+                daily["grid_energy"] = value.clone();
+            }
+            MqttClient::process_state_update(
+                serde_json::from_value(serde_json::json!({"daily_stats":daily})).unwrap(),
+                client.state.clone(),
+                None,
+                Arc::new(Mutex::new(NotificationState {
+                    high_consumption: AlertState::new(),
+                    low_water: AlertState::new(),
+                    high_solar: AlertState::new(),
+                    high_load: HashMap::new(),
+                })),
+                None,
+                Arc::new(Mutex::new(EvCache::default())),
+                &Arc::new(StateEmitter::new(false)),
+            );
+            let snapshot = serde_json::from_value(serde_json::json!({
+                "inverter":{"daily_stats":daily}
+            }))
+            .unwrap();
+            let gateway = crate::gateway::snapshot_to_state(&snapshot);
+            for state in [client.get_state(), gateway] {
+                let stats = state.daily_stats.unwrap();
+                assert_eq!(stats.produced_today, Some(7.5));
+                assert_eq!(stats.grid_energy, value);
+                let ipc = serde_json::to_value(stats).unwrap();
+                assert_eq!(ipc["grid_energy"], value.clone().unwrap_or_default());
+            }
+        }
+    }
+
+    #[test]
+    fn selected_backup_survives_cerbo_overlay_and_clears_unavailable_power() {
+        let client = MqttClient::new("localhost".into(), 1883, None, None, "backup-test".into());
+        client.state.lock().unwrap().gt = Some(120.0);
+        let apply = |payload: serde_json::Value| {
+            MqttClient::process_state_update(
+                serde_json::from_value(payload).unwrap(),
+                client.state.clone(),
+                None,
+                Arc::new(Mutex::new(NotificationState {
+                    high_consumption: AlertState::new(),
+                    low_water: AlertState::new(),
+                    high_solar: AlertState::new(),
+                    high_load: HashMap::new(),
+                })),
+                None,
+                Arc::new(Mutex::new(EvCache::default())),
+                &Arc::new(StateEmitter::new(false)),
+            );
+        };
+        let mut backup = serde_json::json!({"enabled":true,"available":true,
+            "service":"com.victronenergy.acload.example","device_instance":78,
+            "name":"Home","power":-750.0,"measurement_time":1000.0,"age_seconds":1.0});
+        apply(serde_json::json!({"grid_backup":backup,"grid_using_backup":false}));
+        assert_eq!(client.get_state().grid_backup.unwrap().power, Some(-750.0));
+        assert_eq!(client.get_state().gt, Some(120.0));
+        let observed = client.get_state().grid_backup_observed_at;
+        apply(serde_json::json!({"uptime":20}));
+        assert_eq!(client.get_state().grid_backup_observed_at, observed);
+        assert_eq!(
+            client.get_state().grid_backup.unwrap().name.as_deref(),
+            Some("Home")
+        );
+        backup["power"] = serde_json::Value::Null;
+        backup["available"] = false.into();
+        apply(serde_json::json!({"grid_backup":backup,"grid_using_backup":false}));
+        assert_eq!(client.get_state().grid_backup.unwrap().power, None);
+        backup["service"] = serde_json::Value::Null;
+        apply(serde_json::json!({"grid_backup":backup}));
+        assert_eq!(client.get_state().grid_backup.unwrap().service, None);
+        apply(serde_json::json!({"grid_backup":null}));
+        assert!(client.get_state().grid_backup.is_none());
+        assert_eq!(client.get_state().grid_using_backup, Some(false));
+    }
+
+    #[test]
+    fn override_requires_daemon_support_and_connected_mqtt() {
+        let mut client =
+            MqttClient::new("localhost".into(), 1883, None, None, "override-test".into());
+        client.notification_session = Some(NotificationSession::new("current".into()).unwrap());
+        assert!(client
+            .request_setpoint_override(Some(-10), "id", "current")
+            .unwrap_err()
+            .contains("support"));
+        client.state.lock().unwrap().setpoint_override = Some(SetpointOverrideStatus::default());
+        assert!(client
+            .request_setpoint_override(Some(-10), "id", "current")
+            .unwrap_err()
+            .contains("not connected"));
     }
 
     #[test]
@@ -3509,6 +3735,69 @@ mod tests {
     }
 
     #[test]
+    fn raw_alarm_handler_forwards_live_resolution_after_visibility_only_zero() {
+        let topic = "N/test/battery/0/Alarms/HighVoltage";
+        for (unconfirmed, retained) in [("invalid", false), (r#"{"value":0}"#, true)] {
+            let alarms = Arc::new(Mutex::new(HashMap::new()));
+            let update =
+                |payload, retained| MqttClient::update_raw_alarm(topic, payload, retained, &alarms);
+            // The actual handler's cache/dedup decision admits an active alarm,
+            // then a visibility-only clear. That clear must not end history.
+            assert_eq!(update(r#"{"value":1}"#, false), Some((1, false)));
+            assert_eq!(update(r#"{"value":1}"#, false), None);
+            assert_eq!(update(unconfirmed, retained), Some((0, false)));
+            assert_eq!(alarms.lock().unwrap().get(topic), Some(&0));
+            // Even though the cached numeric value is already zero, confirmed
+            // resolution must reach the UI before the next active occurrence.
+            assert_eq!(update(r#"{"value":0}"#, false), Some((0, true)));
+            assert_eq!(update(r#"{"value":1}"#, false), Some((1, false)));
+            assert_eq!(update(r#"{"value":1}"#, false), None);
+        }
+    }
+
+    #[test]
+    fn replacement_alarm_cache_does_not_hide_its_first_live_resolution() {
+        let topic = "N/test/battery/0/Alarms/HighVoltage";
+        let alarms = Arc::new(Mutex::new(HashMap::new()));
+        assert_eq!(
+            MqttClient::update_raw_alarm(topic, r#"{"value":0}"#, true, &alarms),
+            None
+        );
+        assert_eq!(
+            MqttClient::update_raw_alarm(topic, r#"{"value":0}"#, false, &alarms),
+            Some((0, true))
+        );
+        assert_eq!(
+            MqttClient::update_raw_alarm(topic, r#"{"value":1}"#, false, &alarms),
+            Some((1, false))
+        );
+    }
+
+    #[test]
+    fn raw_alarm_terminal_provenance_requires_an_explicit_live_zero() {
+        assert_eq!(
+            MqttClient::raw_alarm_observation(r#"{"value":0}"#, false),
+            (0, true)
+        );
+        for (payload, retained) in [
+            (r#"{"value":0}"#, true),
+            (r#"{"value":1}"#, false),
+            (r#"{"value":2}"#, false),
+            (r#"{"value":256}"#, false),
+            (r#"{"value":null}"#, false),
+            (r#"{"value":"0"}"#, false),
+            (r#"{"value":false}"#, false),
+            (r#"{}"#, false),
+            ("invalid", false),
+        ] {
+            assert!(
+                !MqttClient::raw_alarm_observation(payload, retained).1,
+                "{payload}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_alarm_topic_modern_and_legacy() {
         assert_eq!(
             MqttClient::parse_alarm_topic("N/portal/battery/288/Alarms/HighVoltage"),
@@ -3543,8 +3832,47 @@ mod tests {
         assert_eq!(n.title, "High voltage");
         assert_eq!(n.body, "JBD Battery Chain 1");
         assert_eq!(n.level, "alarm");
-        assert!(n.ts.contains("2023-"), "unexpected ts {}", n.ts);
+        assert_eq!(n.ts, "2023-11-14T22:13:20+00:00");
         assert_eq!(n.id, "victron-platform-0-2");
+    }
+
+    #[test]
+    fn platform_slot_partial_replay_never_substitutes_receipt_time() {
+        let mut slot = PlatformNotifSlot::default();
+        slot.apply_field(
+            "Description",
+            &serde_json::json!({"value": "Internal failure"}),
+        );
+        assert!(slot.to_notification().unwrap().ts.is_empty());
+        slot.apply_field("DateTime", &serde_json::json!({"value": 1_791_226_020}));
+        let timestamp = slot.to_notification().unwrap().ts;
+        assert_eq!(timestamp, "2026-10-05T18:47:00+00:00");
+        for (field, value) in [
+            ("Active", serde_json::json!(false)),
+            ("Acknowledged", serde_json::json!(false)),
+            ("DeviceName", serde_json::json!("JBD Battery Chain 1")),
+        ] {
+            slot.apply_field(field, &serde_json::json!({"value": value}));
+            assert_eq!(slot.to_notification().unwrap().ts, timestamp);
+        }
+    }
+
+    #[test]
+    fn platform_slot_invalid_datetime_stays_unknown_instead_of_becoming_new() {
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(i64::MAX),
+            serde_json::json!("invalid"),
+        ] {
+            let mut slot = PlatformNotifSlot {
+                description: Some("Internal failure".into()),
+                ..Default::default()
+            };
+            slot.apply_field("DateTime", &serde_json::json!({"value": value}));
+            assert!(slot.to_notification().unwrap().ts.is_empty(), "{value}");
+        }
     }
 
     #[test]
@@ -3736,36 +4064,6 @@ mod tests {
     }
 
     #[test]
-    fn resolves_friendly_name_from_entity_id() {
-        let map = states();
-        assert_eq!(
-            load_friendly_name("sensor.washer_power_estimate", &map).as_deref(),
-            Some("Washer")
-        );
-    }
-
-    #[test]
-    fn resolves_friendly_name_from_bare_load_key() {
-        let map = states();
-        assert_eq!(load_friendly_name("stove", &map).as_deref(), Some("Stove"));
-        assert_eq!(load_friendly_name("dryer", &map).as_deref(), Some("Dryer"));
-    }
-
-    #[test]
-    fn prefers_most_specific_matching_entity() {
-        let map = states();
-        // Both switch.stove (Stove) and sensor.stove_power (Stove Power) match "stove";
-        // switch.stove is the shorter/more specific entity id.
-        assert_eq!(load_friendly_name("stove", &map).as_deref(), Some("Stove"));
-    }
-
-    #[test]
-    fn returns_none_when_no_match() {
-        let map = states();
-        assert_eq!(load_friendly_name("no_such_load", &map), None);
-    }
-
-    #[test]
     fn water_mode_write_topic_matches_gx_mqtt_api() {
         assert_eq!(
             MqttClient::water_mode_write_topic("portal42", 1),
@@ -3800,19 +4098,6 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_when_friendly_name_missing() {
-        let mut map = HashMap::new();
-        map.insert(
-            "sensor.plain".to_string(),
-            HaEntityEntry {
-                state: "on".to_string(),
-                attributes: None,
-            },
-        );
-        assert_eq!(load_friendly_name("plain", &map), None);
-    }
-
-    #[test]
     fn partial_device_serializes_without_nulls() {
         // The UI guards optional battery fields with `!== undefined`; a JSON
         // `null` passes that check and crashes rendering (null.toFixed).
@@ -3829,6 +4114,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(serde_json::to_string(&b).unwrap(), r#"{"soc":87.5}"#);
+    }
+
+    #[test]
+    fn daemon_header_control_preserves_state_key_in_frontend_payload() {
+        let control = serde_json::json!({
+            "id": "charging", "label": "Charging", "entity": "only_charging",
+            "state_key": "only_charging"
+        });
+        let raw: RawInverterState = serde_json::from_value(serde_json::json!({
+            "ui_config": {"header_toggles": [control]}
+        }))
+        .unwrap();
+        let header = raw.ui_config.unwrap().header_toggles.unwrap();
+        assert_eq!(header[0].state_key.as_deref(), Some("only_charging"));
+        assert_eq!(serde_json::to_value(&header[0]).unwrap(), control);
     }
 
     #[test]
@@ -3859,6 +4159,83 @@ mod tests {
             .publish_command("toggle", serde_json::json!({"entity": "only_charging"}))
             .unwrap_err();
         assert!(err.to_string().contains("not connected"));
+    }
+
+    #[test]
+    fn publish_options_preserve_wire_qos_retention_and_payloads() {
+        // Inspect real rumqttc requests without a broker, network, or MQTT runtime.
+        let mut client =
+            MqttClient::new("localhost".into(), 1883, None, None, "options-test".into());
+        client.set_portal_id(Some("fixture".into()));
+        client.notification_session = Some(NotificationSession::new("current".into()).unwrap());
+        let (tx, rx) = flume::bounded(16);
+        *client.client.lock().unwrap() = Some(Client::from_sender(tx));
+        {
+            let mut state = client.state.lock().unwrap();
+            state.setpoint_override = Some(SetpointOverrideStatus::default());
+            state.ess_mode = Some(EssMode {
+                selection_supported: Some(true),
+                ..Default::default()
+            });
+            state.ess_mode_observed_at = Some(utc_time::unix_seconds_now());
+        }
+        client
+            .publish_command("toggle", serde_json::json!({"entity":"only_charging"}))
+            .unwrap();
+        client
+            .publish_command(
+                "set_ess_mode",
+                serde_json::json!({"mode":"off","request_id":"fixture"}),
+            )
+            .unwrap();
+        client
+            .request_setpoint_override(Some(-10), "fixture", "current")
+            .unwrap();
+        client.set_water_mode("pump", 1).unwrap();
+        client.acknowledge_victron_notification(3, 4).unwrap();
+        let expected = [
+            ("inverter/cmd/toggle", QoS::AtLeastOnce),
+            ("inverter/cmd/set_ess_mode", QoS::AtMostOnce),
+            ("inverter/cmd/setpoint_override", QoS::AtMostOnce),
+            ("W/fixture/pump/1/Mode", QoS::AtLeastOnce),
+            (
+                "W/fixture/platform/3/Notifications/4/Silenced",
+                QoS::AtLeastOnce,
+            ),
+            (
+                "W/fixture/platform/3/Notifications/4/Acknowledged",
+                QoS::AtLeastOnce,
+            ),
+            (
+                "W/fixture/platform/3/Notifications/AcknowledgeAll",
+                QoS::AtLeastOnce,
+            ),
+        ];
+        for (index, (topic, qos)) in expected.into_iter().enumerate() {
+            let rumqttc::Request::Publish(packet) = rx.try_recv().unwrap() else {
+                panic!("Expected queued publish");
+            };
+            assert_eq!(packet.topic.as_ref(), topic.as_bytes());
+            assert_eq!(packet.qos, qos);
+            assert!(
+                !packet.retain,
+                "Commands must not be replayed as retained state"
+            );
+            let value: serde_json::Value = serde_json::from_slice(&packet.payload).unwrap();
+            match index {
+                0 => assert_eq!(value["entity"], "only_charging"),
+                1 => {
+                    assert_eq!(value["mode"], "off");
+                    assert_eq!(value["request_id"], "fixture");
+                }
+                2 => assert_eq!(
+                    value,
+                    serde_json::json!({"value":-10,"request_id":"fixture"})
+                ),
+                _ => assert_eq!(value, serde_json::json!({"value":1})),
+            }
+        }
+        assert!(rx.is_empty());
     }
 
     #[test]
@@ -3967,7 +4344,6 @@ mod tests {
                 high_solar: AlertState::new(),
                 high_load: std::collections::HashMap::new(),
             })),
-            None,
             Some(cerbo_devices),
             ev_cache.clone(),
             &Arc::new(StateEmitter::new(true)),
@@ -4020,9 +4396,8 @@ mod tests {
     }
 
     #[test]
-    fn ev_cache_zero_soc_does_not_clobber_real_soc() {
-        // inverter-control publishes car_soc=0 when no car is connected.
-        // The cache must refuse to overwrite a real SoC with 0.
+    fn ev_cache_zero_soc_obeys_throttle_window() {
+        // Direct zero SoC is throttled just like any other Cerbo sample.
         let mut cache = EvCache::default();
         let instances = Some((Some(22), Some(40)));
 
@@ -4034,7 +4409,7 @@ mod tests {
         .is_some());
         assert_eq!(st.car_soc, Some(66.0));
 
-        // Second: daemon publishes 0 → cache refuses update (preserves real).
+        // Second: direct zero within the TTL preserves the cached sample.
         // apply_ev_message still copies cached value onto st2 and returns Some.
         let mut st2 = InverterState::default();
         assert_eq!(
@@ -4043,6 +4418,101 @@ mod tests {
         );
         assert_eq!(st2.car_soc, Some(66.0)); // cached value preserved, not clobbered
         assert_eq!(st.car_soc, Some(66.0));
+    }
+
+    #[test]
+    fn ev_cache_aged_direct_soc_accepts_zero_and_recovers() {
+        let instances = Some((Some(22), Some(40)));
+        for (kind, instance) in [("ev", 22), ("evcharger", 40)] {
+            let mut cache = EvCache::default();
+            let mut state = InverterState::default();
+            MqttClient::apply_ev_message(
+                &mut state, &mut cache, kind, instance, "Soc", 66.0, &instances,
+            );
+            let aged = Instant::now()
+                .checked_sub(EV_CACHE_TTL + Duration::from_secs(1))
+                .expect("test clock can represent an expired EV sample");
+            cache.car_soc.as_mut().unwrap().1 = aged;
+
+            // An unrelated instance cannot overwrite or refresh the selected sample.
+            assert_eq!(
+                MqttClient::apply_ev_message(
+                    &mut state,
+                    &mut cache,
+                    kind,
+                    instance + 1,
+                    "Soc",
+                    0.0,
+                    &instances,
+                ),
+                None,
+            );
+            assert_eq!(cache.car_soc, Some((66.0, aged)));
+            MqttClient::apply_ev_message(
+                &mut state, &mut cache, kind, instance, "Soc", -1.0, &instances,
+            );
+            assert_eq!(cache.car_soc, Some((66.0, aged)));
+            assert_eq!(state.car_soc, Some(66.0));
+
+            assert_eq!(
+                MqttClient::apply_ev_message(
+                    &mut state, &mut cache, kind, instance, "Soc", 0.0, &instances,
+                ),
+                Some(EvField::CarSoc),
+            );
+            assert_eq!(state.car_soc, Some(0.0));
+            let mut restored = InverterState::default();
+            cache.restore_into(&mut restored);
+            assert_eq!(restored.car_soc, Some(0.0));
+            assert!(restored.ev_present || restored.evcharger_present);
+
+            cache.car_soc.as_mut().unwrap().1 = aged;
+            MqttClient::apply_ev_message(
+                &mut state, &mut cache, kind, instance, "Soc", 25.0, &instances,
+            );
+            assert_eq!(state.car_soc, Some(25.0));
+        }
+    }
+
+    #[test]
+    fn ev_cache_daemon_zero_does_not_replace_direct_soc() {
+        for direct_soc in [66.0, 0.0] {
+            let state = Arc::new(Mutex::new(InverterState::default()));
+            let ev_cache = Arc::new(Mutex::new(EvCache::default()));
+            MqttClient::apply_ev_message(
+                &mut state.lock().unwrap(),
+                &mut ev_cache.lock().unwrap(),
+                "ev",
+                22,
+                "Soc",
+                direct_soc,
+                &Some((Some(22), Some(40))),
+            );
+            let raw: RawInverterState =
+                serde_json::from_str(r#"{"car_soc":0,"latest_version":"daemon-merge-witness"}"#)
+                    .unwrap();
+            MqttClient::process_state_update(
+                raw,
+                state.clone(),
+                None,
+                Arc::new(Mutex::new(NotificationState {
+                    high_consumption: AlertState::new(),
+                    low_water: AlertState::new(),
+                    high_solar: AlertState::new(),
+                    high_load: std::collections::HashMap::new(),
+                })),
+                Some(Arc::new(Mutex::new(CerboDevices::default()))),
+                ev_cache,
+                &Arc::new(StateEmitter::new(true)),
+            );
+            let merged = state.lock().unwrap();
+            assert_eq!(
+                merged.latest_version.as_deref(),
+                Some("daemon-merge-witness")
+            );
+            assert_eq!(merged.car_soc, Some(direct_soc));
+            assert!(merged.ev_present);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -4082,7 +4552,6 @@ mod tests {
                 high_solar: AlertState::new(),
                 high_load: std::collections::HashMap::new(),
             })),
-            None,
             Some(cerbo_devices),
             ev_cache,
             &Arc::new(StateEmitter::new(true)),
@@ -4167,7 +4636,6 @@ mod tests {
                 high_solar: AlertState::new(),
                 high_load: std::collections::HashMap::new(),
             })),
-            None,
             Some(cerbo_devices),
             ev_cache,
             &Arc::new(StateEmitter::new(true)),
@@ -4221,7 +4689,6 @@ mod tests {
             state.clone(),
             None,
             empty_notifications(),
-            None,
             None,
             ev_cache,
             &Arc::new(StateEmitter::new(true)),
@@ -4295,7 +4762,6 @@ mod tests {
             state.clone(),
             None,
             empty_notifications(),
-            None,
             Some(cerbo_devices),
             ev_cache,
             &Arc::new(StateEmitter::new(true)),
@@ -4343,6 +4809,7 @@ mod tests {
             ess_mode: Some(EssMode {
                 mode_name: Some("Optimized".into()),
                 is_external: Some(true),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -4351,7 +4818,6 @@ mod tests {
             state.clone(),
             None,
             empty_notifications(),
-            None,
             Some(cerbo_devices),
             ev_cache,
             &Arc::new(StateEmitter::new(true)),
@@ -4421,7 +4887,6 @@ mod tests {
             state.clone(),
             None,
             empty_notifications(),
-            None,
             Some(cerbo_devices),
             ev_cache,
             &Arc::new(StateEmitter::new(true)),
@@ -4486,7 +4951,6 @@ mod tests {
             None,
             empty_notifications(),
             None,
-            None,
             ev_cache,
             &Arc::new(StateEmitter::new(true)),
         );
@@ -4508,465 +4972,33 @@ mod tests {
 }
 
 #[cfg(test)]
-mod camera_topic_tests {
-    use super::*;
-
-    #[test]
-    fn split_camera_topics_semicolon() {
-        let topics = split_camera_topics(&Some(
-            "kerberos/desktop/events; frigate/events ; ;".to_string(),
-        ));
-        assert_eq!(
-            topics,
-            vec![
-                "kerberos/desktop/events".to_string(),
-                "frigate/events".to_string()
-            ]
-        );
-        assert!(split_camera_topics(&None).is_empty());
-        assert!(split_camera_topics(&Some("  ; ;".to_string())).is_empty());
-    }
-
-    #[test]
-    fn camera_topic_matches_any_pattern() {
-        let cfg = Some("kerberos/desktop/events;frigate/events".to_string());
-        assert!(camera_topic_matches("frigate/events", &cfg));
-        assert!(camera_topic_matches("kerberos/desktop/events", &cfg));
-        assert!(!camera_topic_matches("other/topic", &cfg));
-    }
-
-    fn expect_open_clip(action: Option<CameraMqttAction>) -> CameraEvent {
-        match action {
-            Some(CameraMqttAction::OpenClip(ev)) => ev,
-            other => panic!("expected OpenClip, got {other:?}"),
-        }
-    }
-
-    fn expect_start_notify(action: Option<CameraMqttAction>) -> String {
-        match action {
-            Some(CameraMqttAction::StartNotify { agent_name }) => agent_name,
-            other => panic!("expected StartNotify, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_kerberos_camera_event_unchanged() {
-        let payload = r#"{"agent_name":"Porch","video_url":"http://cam/clip.mp4","timestamp":"t"}"#;
-        let ev = expect_open_clip(parse_camera_mqtt_payload(
-            "kerberos/desktop/events",
-            payload,
-            &None,
-            &None,
-            &None,
-        ));
-        assert_eq!(ev.agent_name, "Porch");
-        assert_eq!(ev.video_url, "http://cam/clip.mp4");
-    }
-
-    #[test]
-    fn parse_frigate_end_with_clip() {
-        let _serial = FRIGATE_DEDUPE_TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reset_frigate_clip_dedupe_for_tests();
-        let payload = r#"{
-            "type":"end",
-            "before":{"id":"abc","camera":"front","has_clip":false},
-            "after":{"id":"abc","camera":"front","label":"person","has_clip":true}
-        }"#;
-        let base = Some("http://192.168.151.21:5005".to_string());
-        let ev = expect_open_clip(parse_camera_mqtt_payload(
-            "kerberos/desktop/events",
-            payload,
-            &base,
-            &None,
-            &None,
-        ));
-        assert_eq!(ev.agent_name, "Frigate Front");
-        assert_eq!(
-            ev.video_url,
-            "http://192.168.151.21:5005/api/events/abc/clip.mp4"
-        );
-    }
-
-    #[test]
-    fn parse_frigate_new_is_start_notify_not_open_clip() {
-        let _serial = FRIGATE_DEDUPE_TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reset_frigate_clip_dedupe_for_tests();
-        let payload = r#"{
-            "type":"new",
-            "before":null,
-            "after":{"id":"abc","camera":"front","label":"person","has_clip":false}
-        }"#;
-        let base = Some("http://192.168.151.21:5005".to_string());
-        let agent = expect_start_notify(parse_camera_mqtt_payload(
-            "kerberos/desktop/events",
-            payload,
-            &base,
-            &None,
-            &None,
-        ));
-        assert_eq!(agent, "Frigate Front");
-    }
-
-    #[test]
-    fn parse_frigate_new_does_not_require_base_url() {
-        let _serial = FRIGATE_DEDUPE_TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reset_frigate_clip_dedupe_for_tests();
-        let payload = r#"{
-            "type":"new",
-            "after":{"id":"abc","camera":"front","has_clip":false}
-        }"#;
-        let agent = expect_start_notify(parse_camera_mqtt_payload(
-            "kerberos/desktop/events",
-            payload,
-            &None,
-            &None,
-            &None,
-        ));
-        assert_eq!(agent, "Frigate Front");
-    }
-
-    #[test]
-    fn parse_frigate_new_dedupes_same_id() {
-        let _serial = FRIGATE_DEDUPE_TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reset_frigate_clip_dedupe_for_tests();
-        let payload = r#"{
-            "type":"new",
-            "after":{"id":"abc","camera":"front","has_clip":false}
-        }"#;
-        assert!(matches!(
-            parse_camera_mqtt_payload("kerberos/desktop/events", payload, &None, &None, &None),
-            Some(CameraMqttAction::StartNotify { .. })
-        ));
-        assert!(
-            parse_camera_mqtt_payload("kerberos/desktop/events", payload, &None, &None, &None)
-                .is_none(),
-            "same Frigate event id must not start-notify twice"
-        );
-    }
-
-    #[test]
-    fn parse_frigate_new_then_end_still_opens_clip() {
-        let _serial = FRIGATE_DEDUPE_TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reset_frigate_clip_dedupe_for_tests();
-        let base = Some("http://192.168.151.21:5005".to_string());
-        let new_payload = r#"{
-            "type":"new",
-            "after":{"id":"abc","camera":"front","has_clip":false}
-        }"#;
-        let end_payload = r#"{
-            "type":"end",
-            "after":{"id":"abc","camera":"front","has_clip":true}
-        }"#;
-        expect_start_notify(parse_camera_mqtt_payload(
-            "kerberos/desktop/events",
-            new_payload,
-            &base,
-            &None,
-            &None,
-        ));
-        let ev = expect_open_clip(parse_camera_mqtt_payload(
-            "kerberos/desktop/events",
-            end_payload,
-            &base,
-            &None,
-            &None,
-        ));
-        assert_eq!(
-            ev.video_url,
-            "http://192.168.151.21:5005/api/events/abc/clip.mp4"
-        );
-    }
-
-    #[test]
-    fn parse_frigate_dedupes_same_id_and_sibling_camera_events() {
-        let _serial = FRIGATE_DEDUPE_TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reset_frigate_clip_dedupe_for_tests();
-        let base = Some("http://192.168.151.21:5005".to_string());
-        let first = r#"{
-            "type":"end",
-            "after":{"id":"evt-w7ji4q","camera":"front","has_clip":true}
-        }"#;
-        let same_id = r#"{
-            "type":"end",
-            "after":{"id":"evt-w7ji4q","camera":"front","has_clip":true}
-        }"#;
-        let sibling = r#"{
-            "type":"end",
-            "after":{"id":"evt-adhuwv","camera":"front","has_clip":true}
-        }"#;
-        assert!(matches!(
-            parse_camera_mqtt_payload("kerberos/desktop/events", first, &base, &None, &None),
-            Some(CameraMqttAction::OpenClip(_))
-        ));
-        assert!(
-            parse_camera_mqtt_payload("kerberos/desktop/events", same_id, &base, &None, &None)
-                .is_none(),
-            "same Frigate event id must not open twice"
-        );
-        assert!(
-            parse_camera_mqtt_payload("kerberos/desktop/events", sibling, &base, &None, &None)
-                .is_none(),
-            "overlapping sibling event on same camera must be suppressed"
-        );
-    }
-
-    #[test]
-    fn parse_frigate_new_does_not_open_clip() {
-        let _serial = FRIGATE_DEDUPE_TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reset_frigate_clip_dedupe_for_tests();
-        let payload = r#"{
-            "type":"new",
-            "before":null,
-            "after":{"id":"abc","camera":"front","has_clip":false}
-        }"#;
-        let base = Some("http://192.168.151.21:5005".to_string());
-        assert!(
-            !matches!(
-                parse_camera_mqtt_payload("kerberos/desktop/events", payload, &base, &None, &None),
-                Some(CameraMqttAction::OpenClip(_))
-            ),
-            "Frigate type=new must not open a clip"
-        );
-    }
-
-    #[test]
-    fn parse_frigate_skips_update_when_clip_becomes_true() {
-        // Early update with has_clip flip is intentionally ignored; we wait for
-        // type=="end" so Frigate can finish encoding before download.
-        let payload = r#"{
-            "type":"update",
-            "before":{"id":"xyz","camera":"driveway","has_clip":false},
-            "after":{"id":"xyz","camera":"driveway","has_clip":true}
-        }"#;
-        let base = Some("http://frigate.local:5000/".to_string());
-        assert!(
-            parse_camera_mqtt_payload("kerberos/desktop/events", payload, &base, &None, &None)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn parse_frigate_skips_end_without_clip() {
-        let payload = r#"{
-            "type":"end",
-            "before":{"id":"xyz","camera":"driveway","has_clip":false},
-            "after":{"id":"xyz","camera":"driveway","has_clip":false}
-        }"#;
-        let base = Some("http://frigate.local:5000/".to_string());
-        assert!(
-            parse_camera_mqtt_payload("kerberos/desktop/events", payload, &base, &None, &None)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn parse_frigate_skips_without_base_url() {
-        let payload = r#"{
-            "type":"end",
-            "after":{"id":"abc","camera":"front","has_clip":true}
-        }"#;
-        assert!(
-            parse_camera_mqtt_payload("kerberos/desktop/events", payload, &None, &None, &None)
-                .is_none()
-        );
-        assert!(parse_camera_mqtt_payload(
-            "kerberos/desktop/events",
-            payload,
-            &Some("".to_string()),
-            &None,
-            &None
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn parse_ring_motion_on_with_template_opens_snapshot() {
-        let _serial = RING_DEDUPE_TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reset_ring_dedupe_for_tests();
-        let topic = "ring/18d65208-6816-4bbe-bf09-310b7a201feb/camera/54e019cac69d/motion/state";
-        let template =
-            Some("http://ha:8123/api/camera_proxy/camera.front_door_snapshot".to_string());
-        let ev = expect_open_clip(parse_camera_mqtt_payload(
-            topic, "ON", &None, &template, &None,
-        ));
-        assert_eq!(ev.agent_name, "Ring Motion (54e019cac69d)");
-        assert_eq!(
-            ev.video_url,
-            "http://ha:8123/api/camera_proxy/camera.front_door_snapshot"
-        );
-    }
-
-    #[test]
-    fn parse_ring_motion_off_ignored() {
-        let _serial = RING_DEDUPE_TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reset_ring_dedupe_for_tests();
-        let topic = "ring/18d65208-6816-4bbe-bf09-310b7a201feb/camera/54e019cac69d/motion/state";
-        assert!(parse_camera_mqtt_payload(topic, "OFF", &None, &None, &None).is_none());
-    }
-
-    #[test]
-    fn parse_ring_ding_without_template_is_start_notify() {
-        let _serial = RING_DEDUPE_TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reset_ring_dedupe_for_tests();
-        let topic = "ring/18d65208-6816-4bbe-bf09-310b7a201feb/camera/54e019cac69d/ding/state";
-        let agent =
-            expect_start_notify(parse_camera_mqtt_payload(topic, "ON", &None, &None, &None));
-        assert_eq!(agent, "Ring Ding (54e019cac69d)");
-    }
-
-    #[test]
-    fn parse_ring_template_placeholders() {
-        let _serial = RING_DEDUPE_TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reset_ring_dedupe_for_tests();
-        let topic = "ring/loc-1/camera/dev-2/motion/state";
-        let template = Some("http://media/{location_id}/{device_id}/{event}.jpg".to_string());
-        let ev = expect_open_clip(parse_camera_mqtt_payload(
-            topic, "on", &None, &template, &None,
-        ));
-        assert_eq!(ev.video_url, "http://media/loc-1/dev-2/motion.jpg");
-    }
-
-    #[test]
-    fn camera_topic_matches_ring_wildcard() {
-        let cfg = Some(
-            "kerberos/desktop/events;ring/+/camera/+/motion/state;ring/+/camera/+/ding/state"
-                .to_string(),
-        );
-        assert!(camera_topic_matches(
-            "ring/18d65208-6816-4bbe-bf09-310b7a201feb/camera/54e019cac69d/motion/state",
-            &cfg
-        ));
-        assert!(camera_topic_matches(
-            "ring/18d65208-6816-4bbe-bf09-310b7a201feb/camera/54e019cac69d/ding/state",
-            &cfg
-        ));
-        assert!(!camera_topic_matches(
-            "ring/18d65208-6816-4bbe-bf09-310b7a201feb/camera/54e019cac69d/snapshot/image",
-            &cfg
-        ));
-    }
-
-    #[test]
-    fn parse_ring_does_not_break_kerberos() {
-        let payload = r#"{"agent_name":"Porch","video_url":"http://cam/clip.mp4"}"#;
-        let ev = expect_open_clip(parse_camera_mqtt_payload(
-            "kerberos/desktop/events",
-            payload,
-            &None,
-            &Some("http://ha/ignored".to_string()),
-            &None,
-        ));
-        assert_eq!(ev.agent_name, "Porch");
-        assert_eq!(ev.video_url, "http://cam/clip.mp4");
-    }
-}
-
-#[cfg(test)]
-mod frigate_clip_dedupe_tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn allows_first_open_then_blocks_same_id() {
-        let mut state = FrigateClipDedupeState::new();
-        let t0 = Instant::now();
-        assert!(frigate_clip_should_open(&mut state, "id-a", "front", t0));
-        assert!(!frigate_clip_should_open(
-            &mut state,
-            "id-a",
-            "front",
-            t0 + Duration::from_secs(1)
-        ));
-    }
-
-    #[test]
-    fn blocks_sibling_id_on_same_camera_within_cooldown() {
-        let mut state = FrigateClipDedupeState::new();
-        let t0 = Instant::now();
-        assert!(frigate_clip_should_open(&mut state, "w7ji4q", "front", t0));
-        assert!(!frigate_clip_should_open(
-            &mut state,
-            "adhuwv",
-            "front",
-            t0 + Duration::from_secs(2)
-        ));
-    }
-
-    #[test]
-    fn allows_different_camera_immediately() {
-        let mut state = FrigateClipDedupeState::new();
-        let t0 = Instant::now();
-        assert!(frigate_clip_should_open(&mut state, "id-1", "front", t0));
-        assert!(frigate_clip_should_open(
-            &mut state,
-            "id-2",
-            "back",
-            t0 + Duration::from_secs(1)
-        ));
-    }
-
-    #[test]
-    fn allows_same_camera_after_cooldown() {
-        let mut state = FrigateClipDedupeState::new();
-        let t0 = Instant::now();
-        assert!(frigate_clip_should_open(&mut state, "id-1", "front", t0));
-        assert!(frigate_clip_should_open(
-            &mut state,
-            "id-2",
-            "front",
-            t0 + FRIGATE_CAMERA_COOLDOWN + Duration::from_secs(1)
-        ));
-    }
-
-    #[test]
-    fn allows_same_id_after_ttl() {
-        let mut state = FrigateClipDedupeState::new();
-        let t0 = Instant::now();
-        assert!(frigate_clip_should_open(&mut state, "id-a", "front", t0));
-        // Advance past both camera cooldown and id TTL.
-        let later = t0 + FRIGATE_EVENT_ID_TTL + Duration::from_secs(1);
-        assert!(frigate_clip_should_open(&mut state, "id-a", "front", later));
-    }
-
-    #[test]
-    fn start_notify_allows_first_then_blocks_same_id() {
-        let mut state = FrigateClipDedupeState::new();
-        let t0 = Instant::now();
-        assert!(frigate_start_should_notify(&mut state, "id-a", "front", t0));
-        assert!(!frigate_start_should_notify(
-            &mut state,
-            "id-a",
-            "front",
-            t0 + Duration::from_secs(1)
-        ));
-    }
-}
-
-#[cfg(test)]
 mod reconnect_policy_tests {
-    use super::mqtt_reconnect_delay_secs;
+    use super::{mqtt_reconnect_delay_secs, MqttLoopOutcome};
+
+    #[test]
+    fn connected_error_resets_backoff_without_hiding_the_failure() {
+        let mut attempt = 0;
+        for expected in [5, 10, 20, 40, 60, 60] {
+            let failed = MqttLoopOutcome::failed(false, "connection refused".into());
+            assert_eq!(failed.reconnect_delay(&mut attempt), expected);
+        }
+        for _ in 0..3 {
+            let interrupted =
+                MqttLoopOutcome::failed(true, "connection reset after ConnAck".into());
+            assert!(interrupted.error.is_some());
+            assert_eq!(interrupted.reconnect_delay(&mut attempt), 5);
+            assert_eq!(attempt, 1);
+        }
+        assert_eq!(
+            MqttLoopOutcome::failed(false, "offline".into()).reconnect_delay(&mut attempt),
+            10
+        );
+        let clean = MqttLoopOutcome {
+            ever_connected: true,
+            error: None,
+        };
+        assert_eq!(clean.reconnect_delay(&mut attempt), 5);
+    }
 
     #[test]
     fn mqtt_reconnect_delay_secs_caps() {
@@ -4982,6 +5014,105 @@ mod reconnect_policy_tests {
 #[cfg(test)]
 mod keepalive_lifecycle_tests {
     use super::*;
+    #[test]
+    fn disconnect_and_stop_withdraw_override_until_fresh_telemetry() {
+        let mut client = MqttClient::new(
+            "unused.invalid".into(),
+            1883,
+            None,
+            None,
+            "offline-test".into(),
+        );
+        client.notification_session = Some(NotificationSession::new("current".into()).unwrap());
+        let active = SetpointOverrideStatus {
+            value: Some(100),
+            request_id: Some("old".into()),
+            last_error: None,
+        };
+        assert!(client.setpoint_override_status().is_none());
+        client.state.lock().unwrap().setpoint_override = Some(SetpointOverrideStatus {
+            value: None,
+            request_id: Some("accepted-stop".into()),
+            last_error: None,
+        });
+        let inactive = client.setpoint_override_status().unwrap();
+        assert_eq!(inactive.value, None);
+        assert_eq!(inactive.request_id.as_deref(), Some("accepted-stop"));
+        client.state.lock().unwrap().setpoint_override = Some(active.clone());
+        assert_eq!(client.setpoint_override_status().unwrap().value, Some(100));
+        MqttClient::invalidate_connection_state(&client.state);
+        assert!(client.setpoint_override_status().is_none());
+        assert!(client
+            .request_setpoint_override(Some(200), "next", "current")
+            .unwrap_err()
+            .contains("Waiting"));
+        // Transport construction alone does not restore the old status.
+        let options = MqttOptions::new("offline-test", ("unused.invalid".to_string(), 1883));
+        let (publisher, _connection) = Client::builder(options).capacity(4).build();
+        *client.client.lock().unwrap() = Some(publisher);
+        assert!(client.setpoint_override_status().is_none());
+        assert!(client
+            .request_setpoint_override(Some(200), "next", "current")
+            .is_err());
+        client.state.lock().unwrap().setpoint_override = Some(active);
+        assert!(client.setpoint_override_status().is_some());
+        client.stop();
+        assert!(client.state.lock().unwrap().setpoint_override.is_none());
+        assert!(client.setpoint_override_status().is_none());
+    }
+
+    #[test]
+    fn stale_override_command_is_rejected_before_any_enqueue() {
+        let mut client = MqttClient::new(
+            "unused.invalid".into(),
+            1883,
+            None,
+            None,
+            "offline-test".into(),
+        );
+        client.notification_session = Some(NotificationSession::new("current".into()).unwrap());
+        client.state.lock().unwrap().setpoint_override = Some(SetpointOverrideStatus {
+            value: None,
+            request_id: None,
+            last_error: None,
+        });
+        // Inspect actual rumqttc requests without a broker or network runtime.
+        let (tx, rx) = flume::bounded(1);
+        *client.client.lock().unwrap() = Some(Client::from_sender(tx));
+        for _ in 0..8 {
+            let error = client
+                .request_setpoint_override(Some(200), "stale", "previous")
+                .unwrap_err();
+            assert!(error.contains("connection changed"));
+            assert!(!error.contains("request was sent"));
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "stale source must not enqueue a command"
+        );
+        client
+            .request_setpoint_override(Some(200), "current-request", "current")
+            .unwrap();
+        let rumqttc::Request::Publish(publish) = rx.try_recv().unwrap() else {
+            panic!("expected exactly one publish");
+        };
+        assert_eq!(
+            publish.topic.as_ref(),
+            "inverter/cmd/setpoint_override".as_bytes()
+        );
+        assert_eq!(publish.qos, QoS::AtMostOnce);
+        assert!(!publish.retain);
+        let body: serde_json::Value = serde_json::from_slice(&publish.payload).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"value":200,"request_id":"current-request"})
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "must not retry or send a second command"
+        );
+    }
+
     #[test]
     fn stopping_session_or_connection_finishes_actual_keepalive_task() {
         for stop_session in [false, true] {

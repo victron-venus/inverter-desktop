@@ -1,7 +1,12 @@
 name: Mobile
 
 on:
-  workflow_call: {}
+  workflow_call:
+    inputs:
+      run-ios-build:
+        description: Run the iOS archive for source changes and full qualification
+        type: boolean
+        default: true
   # Quality gate owns PR validation; Release pipeline owns main validation.
   workflow_dispatch: {}
 
@@ -14,22 +19,25 @@ permissions:
 
 jobs:
   ios:
+    if: ${{ github.event_name == 'workflow_dispatch' || inputs.run-ios-build }}
     runs-on: macos-latest
+    env:
+      INVERTER_BUILD_PROFILE: mobile
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: pnpm
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-apple-ios
       - name: Get version
@@ -38,6 +46,8 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Test iOS package version validation
         run: python3 -m unittest discover -s scripts -p test_ios_version.py
+      - name: Test mobile native boundary verifier
+        run: python3 -m unittest discover -s tests -p test_mobile_native_boundary.py
 
       - name: Init iOS project
         env:
@@ -124,32 +134,42 @@ jobs:
           python3 scripts/ios_version.py verify inverter-dashboard-ios.ipa --version "$TAURI_APP_VERSION"
           echo "Created inverter-dashboard-ios.ipa"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - name: Verify packaged iOS excludes desktop features
+        run: python3 scripts/check-mobile-native-boundary.py --platform ios --artifact inverter-dashboard-ios.ipa
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: inverter-dashboard-ios-v${{ steps.version.outputs.version }}
           path: inverter-dashboard-ios.ipa
 
+    timeout-minutes: 30
   android:
-    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
+    env:
+      INVERTER_BUILD_PROFILE: mobile
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: pnpm
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
       - name: Setup Java
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -165,8 +185,11 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -p 'test_play_upload_signing.py' -v
           python3 -m unittest discover -s tests -p 'test_native_alignment.py' -v
+          python3 -m unittest discover -s tests -p 'test_gradle_wrapper_integrity.py' -v
       - name: Setup Android SDK
-        uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699 # v4.0.1
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: platform-tools
       - name: Install required Android SDK components (compileSdk 36, build-tools 34.0.0)
         run: bash scripts/ci-android-install-sdk.sh
       - name: Get version
@@ -177,8 +200,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libssl-dev
+      - name: Verify committed Gradle bootstrap
+        run: python3 scripts/android/verify_gradle_wrapper.py
       - name: Init Android project
         run: pnpm tauri android init --ci
+      - name: Verify initialized Gradle bootstrap
+        run: python3 scripts/android/verify_gradle_wrapper.py
+      - name: Test combined Android package graph
+        run: python3 -m unittest discover -s tests -p test_android_gradle_graph.py -v
       - name: Fingerprint Android NDK installations
         id: ndk-cache
         shell: bash
@@ -187,19 +216,42 @@ jobs:
           fingerprint=$(sha256sum "$ANDROID_HOME"/ndk/*/source.properties | sha256sum | cut -d' ' -f1)
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - name: Cache Android Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target
           key: android-ndk-${{ steps.ndk-cache.outputs.fingerprint }}
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST ANDROID NDK
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Initialize Android source analysis
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: java-kotlin
+          build-mode: manual
+      - name: Compile upload verifier for source analysis
+        run: |
+          mkdir -p "$RUNNER_TEMP/codeql-upload-verifier"
+          javac --release 17 -d "$RUNNER_TEMP/codeql-upload-verifier" scripts/android/VerifyUploadBundle.java
       - name: Build Android
-        run: pnpm tauri android build --ci
+        env:
+          ORG_GRADLE_PROJECT_inverterAndroidBothPackages: 'true'
+          # CodeQL must observe fresh Kotlin/Java compiler invocations.
+          GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.caching=false -Dorg.gradle.project.kotlin.incremental=false -Dorg.gradle.project.kotlin.compiler.execution.strategy=in-process
+        run: pnpm tauri android build --ci --apk
+      - name: Analyze Android source
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:java-kotlin
       - name: Verify 64-bit Android load and RELRO alignment
         run: python3 scripts/android/check_native_alignment.py src-tauri/gen/android/app/build/outputs/bundle/universalRelease/app-universal-release.aab
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - name: Verify packaged Android excludes desktop features
+        run: >-
+          python3 scripts/check-mobile-native-boundary.py --platform android --artifact
+          src-tauri/gen/android/app/build/outputs/bundle/universalRelease/*.aab
+          src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: inverter-dashboard-android-v${{ steps.version.outputs.version }}
           path: |
             src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
             src-tauri/gen/android/app/build/outputs/bundle/universalRelease/*.aab
+    timeout-minutes: 45
