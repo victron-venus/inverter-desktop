@@ -17,7 +17,9 @@ export function createLockPresentation(t: Translate, label = (value: string) => 
 
   function lockAccessibility(control: DashboardControlView) {
     if (!control.lockState) return {}
-    const description = `${label(control.label)}: ${lockStatus(control)}${control.failed ? `. ${t('lock.unconfirmed')}` : ''}`
+    const unconfirmed = `. ${t('lock.unconfirmed')}`
+    const failureNote = control.failed ? unconfirmed : ''
+    const description = `${label(control.label)}: ${lockStatus(control)}${failureNote}`
     return { 'aria-label': description, title: description }
   }
 

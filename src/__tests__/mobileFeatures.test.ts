@@ -287,7 +287,7 @@ describe('mobile build feature boundary', () => {
         value: -250,
         notificationSession,
       })
-      expect(wrapper.find('output').text()).toContain('-250 W')
+      expect(wrapper.find('output:not([aria-atomic="true"])').text()).toContain('-250 W')
       await wrapper.find('button[aria-label="Setpoint override"]').trigger('click')
       const stop = wrapper.findAll('button').find((button) => button.text() === 'Stop override')!
       await stop.trigger('click')
@@ -296,7 +296,7 @@ describe('mobile build feature boundary', () => {
         value: null,
         notificationSession,
       })
-      expect(wrapper.find('output').exists()).toBe(false)
+      expect(wrapper.find('output:not([aria-atomic="true"])').exists()).toBe(false)
       expect(
         invoke.mock.calls.every(([command]) =>
           ['get_setpoint_override', 'set_setpoint_override'].includes(command)
