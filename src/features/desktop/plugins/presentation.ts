@@ -74,6 +74,13 @@ export function contributionText(item?: DashboardContribution): string {
   return ''
 }
 
+function lockIcon(lockState: LockState | undefined, icon: PresentationIcon | null | undefined) {
+  if (!lockState) return presentationIcon(icon)
+  if (lockState === 'locked') return LockKeyhole
+  if (lockState === 'unlocked') return LockKeyholeOpen
+  return ShieldQuestion
+}
+
 export function createPluginPresentation() {
   const dashboard = createPluginDashboard()
   const entries = computed(() =>
@@ -130,12 +137,6 @@ export function createPluginPresentation() {
   ) {
     if (lockKey) return marks.has(lockKey)
     return actionId ? actionState(plugin, actionId, marks) : false
-  }
-  function lockIcon(lockState: LockState | undefined, icon: PresentationIcon | null | undefined) {
-    if (!lockState) return presentationIcon(icon)
-    if (lockState === 'locked') return LockKeyhole
-    if (lockState === 'unlocked') return LockKeyholeOpen
-    return ShieldQuestion
   }
   function controlAccess(plugin: PluginSnapshot, item: ControlPresentation) {
     const canAct = dashboard.canAct(plugin)
