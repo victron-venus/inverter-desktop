@@ -255,10 +255,26 @@ jobs:
         run: |
           DESKTOP_TLS_PYTHON="$(python -c 'import sys; sys.stdout.write(sys.executable)')"
           DESKTOP_TLS_OPENSSL="$(python -c 'import shutil, sys; p = shutil.which("openssl"); sys.stdout.write(p or ""); sys.exit(p is None)')"
-          export DESKTOP_TLS_PYTHON DESKTOP_TLS_OPENSSL
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             DESKTOP_TLS_OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
           fi
+          # The fixture pairs the CLI with the Python runtime's OpenSSL. The
+          # Windows image moved its bundled CLI to a new major, so pick any
+          # installed OpenSSL 3 CLI and fail loudly when none is present.
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            if ! "$DESKTOP_TLS_OPENSSL" version | grep -q '^OpenSSL 3\.'; then
+              for candidate in \
+                "/c/Program Files/Git/usr/bin/openssl.exe" \
+                "/c/Program Files/Git/mingw64/bin/openssl.exe" \
+                "/c/Program Files/OpenSSL-Win64/bin/openssl.exe"; do
+                if [[ -x "$candidate" ]] && "$candidate" version | grep -q '^OpenSSL 3\.'; then
+                  DESKTOP_TLS_OPENSSL="$candidate"
+                  break
+                fi
+              done
+            fi
+          fi
+          export DESKTOP_TLS_PYTHON DESKTOP_TLS_OPENSSL
           export DESKTOP_TLS_PROBE_OUTPUT_DIR="$RUNNER_TEMP/tls-policy-ha"
           python -c 'import os, subprocess; subprocess.run([os.environ["DESKTOP_TLS_OPENSSL"], "version"], check=True)'
           python -c 'import os; from pathlib import Path; assert not Path(os.environ["DESKTOP_TLS_PROBE_OUTPUT_DIR"]).exists(), "stale probe output"'
@@ -326,6 +342,18 @@ jobs:
         run: |
           DESKTOP_TLS_PYTHON="$(python -c 'import sys; sys.stdout.write(sys.executable)')"
           DESKTOP_TLS_OPENSSL="$(python -c 'import shutil, sys; p = shutil.which("openssl"); sys.stdout.write(p or ""); sys.exit(p is None)')"
+          # Match the CLI major to the Python runtime the probe exercises.
+          if ! "$DESKTOP_TLS_OPENSSL" version | grep -q '^OpenSSL 3\.'; then
+            for candidate in \
+              "/c/Program Files/Git/usr/bin/openssl.exe" \
+              "/c/Program Files/Git/mingw64/bin/openssl.exe" \
+              "/c/Program Files/OpenSSL-Win64/bin/openssl.exe"; do
+              if [[ -x "$candidate" ]] && "$candidate" version | grep -q '^OpenSSL 3\.'; then
+                DESKTOP_TLS_OPENSSL="$candidate"
+                break
+              fi
+            done
+          fi
           export DESKTOP_TLS_PYTHON DESKTOP_TLS_OPENSSL
           export DESKTOP_TLS_PROBE_OUTPUT_DIR="$RUNNER_TEMP/tls-policy-native"
           python -c 'import os, subprocess; subprocess.run([os.environ["DESKTOP_TLS_OPENSSL"], "version"], check=True)'
