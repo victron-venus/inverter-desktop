@@ -1,0 +1,18 @@
+name: Probe Windows OpenSSL
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - shell: bash
+        run: |
+          echo "which: $(command -v openssl || true)"
+          openssl version || true
+          for candidate in "/c/Program Files/Git/usr/bin/openssl.exe" "/c/Program Files/Git/mingw64/bin/openssl.exe" "/c/Program Files/OpenSSL-Win64/bin/openssl.exe"; do
+            if [[ -x "$candidate" ]]; then echo "$candidate -> $("$candidate" version)"; else echo "$candidate missing"; fi
+          done
