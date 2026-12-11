@@ -13,6 +13,7 @@ an existing plan, a release tag, or published package bytes.
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 
 # Subprocess calls below use argument vectors with shell=False.
 import subprocess  # nosec B404
@@ -226,20 +227,10 @@ def verify_reservation(
     _verify_reservation(gh, state, plan, run_id, parent)
 
 
-def verify_reservation_record(
+def _verify_reservation(
     gh: rc.GitHub,
-    plan: dict[str, object],
-    run_id: int,
-    parent: dict[str, object] | None = None,
-) -> None:
-    """Bind the plan to its durable reservation without applying the floor."""
-    state, _ = read_state(gh)
-    _verify_reservation_record(plan, state, run_id, parent)
-
-
-def _verify_reservation_record(
-    plan: dict[str, object],
     state: _Ledger,
+    plan: dict[str, object],
     run_id: int,
     parent: dict[str, object] | None,
 ) -> None:
@@ -249,16 +240,6 @@ def _verify_reservation_record(
         record == {"plan": plan, "parent": parent},
         "Version reservation differs from build plan",
     )
-
-
-def _verify_reservation(
-    gh: rc.GitHub,
-    state: _Ledger,
-    plan: dict[str, object],
-    run_id: int,
-    parent: dict[str, object] | None,
-) -> None:
-    _verify_reservation_record(plan, state, run_id, parent)
     rc.require(
         cast(int, plan["build_number"]) > state["publication_floor"],
         "Build number has already reached or fallen below the publication floor",
@@ -328,6 +309,7 @@ def begin_publication(
     run_id: int,
     parent: dict[str, object] | None = None,
     promotion: bool = False,
+    confirm_before_write: Callable[[], None] | None = None,
 ) -> bytes:
     """Consume the package number with CAS before the first public tag mutation.
 
@@ -345,6 +327,10 @@ def begin_publication(
     else:
         _verify_reservation(gh, state, plan, run_id, parent)
     state["publication_floor"] = cast(int, plan["build_number"])
+    # This is the last point after remote validation and before the single CAS PUT.
+    if confirm_before_write is not None:
+        rc.require(promotion, "Publisher recheck is only valid for promotion")
+        confirm_before_write()
     write_state(gh, state, previous)
     # In-memory confirmation for this call only; never a persisted resume token.
     return rc.json_bytes(state)
