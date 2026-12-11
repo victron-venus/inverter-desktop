@@ -259,8 +259,8 @@ jobs:
             DESKTOP_TLS_OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
           fi
           # The fixture pairs the CLI with the Python runtime's OpenSSL. The
-          # Windows image moved its bundled CLI to a new major, so pick any
-          # installed OpenSSL 3 CLI and fail loudly when none is present.
+          # Windows image moved its bundled CLI to 4.x and no longer ships a 3.x
+          # CLI, so select an installed one or install the pinned package.
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             if ! "$DESKTOP_TLS_OPENSSL" version | grep -q '^OpenSSL 3\.'; then
               for candidate in \
@@ -273,6 +273,14 @@ jobs:
                 fi
               done
             fi
+            if ! "$DESKTOP_TLS_OPENSSL" version | grep -q '^OpenSSL 3\.'; then
+              choco install openssl --version=3.6.2 --no-progress -y >&2
+              DESKTOP_TLS_OPENSSL="/c/Program Files/OpenSSL-Win64/bin/openssl.exe"
+            fi
+          fi
+          if ! "$DESKTOP_TLS_OPENSSL" version | grep -q '^OpenSSL 3\.'; then
+            echo "No OpenSSL 3 CLI is available for the TLS fixtures" >&2
+            exit 1
           fi
           export DESKTOP_TLS_PYTHON DESKTOP_TLS_OPENSSL
           export DESKTOP_TLS_PROBE_OUTPUT_DIR="$RUNNER_TEMP/tls-policy-ha"
@@ -342,7 +350,8 @@ jobs:
         run: |
           DESKTOP_TLS_PYTHON="$(python -c 'import sys; sys.stdout.write(sys.executable)')"
           DESKTOP_TLS_OPENSSL="$(python -c 'import shutil, sys; p = shutil.which("openssl"); sys.stdout.write(p or ""); sys.exit(p is None)')"
-          # Match the CLI major to the Python runtime the probe exercises.
+          # Match the CLI major to the Python runtime the probe exercises. The
+          # Windows image now ships only OpenSSL 4, so install the pinned 3.x.
           if ! "$DESKTOP_TLS_OPENSSL" version | grep -q '^OpenSSL 3\.'; then
             for candidate in \
               "/c/Program Files/Git/usr/bin/openssl.exe" \
@@ -353,6 +362,14 @@ jobs:
                 break
               fi
             done
+          fi
+          if ! "$DESKTOP_TLS_OPENSSL" version | grep -q '^OpenSSL 3\.'; then
+            choco install openssl --version=3.6.2 --no-progress -y >&2
+            DESKTOP_TLS_OPENSSL="/c/Program Files/OpenSSL-Win64/bin/openssl.exe"
+          fi
+          if ! "$DESKTOP_TLS_OPENSSL" version | grep -q '^OpenSSL 3\.'; then
+            echo "No OpenSSL 3 CLI is available for the TLS fixtures" >&2
+            exit 1
           fi
           export DESKTOP_TLS_PYTHON DESKTOP_TLS_OPENSSL
           export DESKTOP_TLS_PROBE_OUTPUT_DIR="$RUNNER_TEMP/tls-policy-native"
