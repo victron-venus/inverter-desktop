@@ -409,8 +409,7 @@ impl CertEngine {
         // SAFETY: `engine` is valid to be written to and the config is valid to be read.
         let res = unsafe { CertCreateCertificateChainEngine(config, &mut engine) };
 
-        #[allow(clippy::as_conversions)]
-        let engine = call_with_last_error(|| match NonNull::new(engine) {
+        let engine = call_with_last_error(|| match NonNull::new(engine.into_raw()) {
             Some(c) if res == TRUE => Some(c),
             _ => None,
         })?;
@@ -445,8 +444,7 @@ impl CertEngine {
         // SAFETY: `engine` is valid to be written to and the config is valid to be read.
         let res = unsafe { CertCreateCertificateChainEngine(config, &mut engine) };
 
-        #[allow(clippy::as_conversions)]
-        let engine = call_with_last_error(|| match NonNull::new(engine as *mut c_void) {
+        let engine = call_with_last_error(|| match NonNull::new(engine.into_raw()) {
             Some(c) if res == TRUE => Some(c),
             _ => None,
         })?;
@@ -684,6 +682,10 @@ impl EnginePtr for *mut c_void {
         val.as_ptr()
     }
 
+    fn into_raw(self) -> *mut c_void {
+        self
+    }
+
     const NULL: Self = ptr::null_mut();
 }
 
@@ -694,6 +696,11 @@ impl EnginePtr for isize {
         val.as_ptr() as isize
     }
 
+    #[allow(clippy::as_conversions)]
+    fn into_raw(self) -> *mut c_void {
+        self as *mut c_void
+    }
+
     const NULL: Self = 0;
 }
 
@@ -701,6 +708,9 @@ impl EnginePtr for isize {
 /// the type of `HCERTCHAINENGINE`.
 trait EnginePtr: Sized {
     fn from_raw(val: NonNull<c_void>) -> Self;
+
+    /// Hand the raw handle back as the pointer type the FFI call expects.
+    fn into_raw(self) -> *mut c_void;
 
     const NULL: Self;
 }
