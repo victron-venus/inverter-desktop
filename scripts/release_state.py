@@ -226,10 +226,20 @@ def verify_reservation(
     _verify_reservation(gh, state, plan, run_id, parent)
 
 
-def _verify_reservation(
+def verify_reservation_record(
     gh: rc.GitHub,
-    state: _Ledger,
     plan: dict[str, object],
+    run_id: int,
+    parent: dict[str, object] | None = None,
+) -> None:
+    """Bind the plan to its durable reservation without applying the floor."""
+    state, _ = read_state(gh)
+    _verify_reservation_record(plan, state, run_id, parent)
+
+
+def _verify_reservation_record(
+    plan: dict[str, object],
+    state: _Ledger,
     run_id: int,
     parent: dict[str, object] | None,
 ) -> None:
@@ -239,6 +249,16 @@ def _verify_reservation(
         record == {"plan": plan, "parent": parent},
         "Version reservation differs from build plan",
     )
+
+
+def _verify_reservation(
+    gh: rc.GitHub,
+    state: _Ledger,
+    plan: dict[str, object],
+    run_id: int,
+    parent: dict[str, object] | None,
+) -> None:
+    _verify_reservation_record(plan, state, run_id, parent)
     rc.require(
         cast(int, plan["build_number"]) > state["publication_floor"],
         "Build number has already reached or fallen below the publication floor",

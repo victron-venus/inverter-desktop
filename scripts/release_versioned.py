@@ -32,6 +32,7 @@ if __package__:
         read_state,
         reserve_plan,
         verify_reservation,
+        verify_reservation_record,
     )
     from .version_receipt import producer_identity, verify_declared_artifacts, verify_receipts, verify_required_build_receipts
 else:
@@ -44,6 +45,7 @@ else:
         read_state,
         reserve_plan,
         verify_reservation,
+        verify_reservation_record,
     )
     from version_receipt import producer_identity, verify_declared_artifacts, verify_receipts, verify_required_build_receipts
 
@@ -726,6 +728,17 @@ def publish_versioned(args: argparse.Namespace) -> dict[str, object]:
             == "final-build",
             "Accepted RC does not permit a final rebuild",
         )
+    if channel in {"beta", "rc"}:
+        final_tag = f"v{plan['base_version']}"
+        # A candidate that was reserved before the stable release completed has
+        # nothing left to publish; report a clean skip instead of a downgrade.
+        if rc.published_release(gh, final_tag):
+            verify_reservation_record(gh, plan, cast(int, run["id"]), parent)
+            return {
+                "status": "superseded",
+                "tag": final_tag,
+                "reason": "Base version is already published",
+            }
     verify_reservation(gh, plan, cast(int, run["id"]), parent)
     rc.ensure_absent(gh, cast(str, plan["tag"]))
     if channel in {"beta", "rc"}:

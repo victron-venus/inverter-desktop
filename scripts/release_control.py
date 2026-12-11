@@ -1481,6 +1481,18 @@ def wait_for_executing_run(
         time.sleep(min(2, remaining))
 
 
+def published_release(gh: GitHub, tag: str) -> bool:
+    """Report whether ``tag`` already names a published, non-draft release."""
+    release = gh.optional(f"releases/tags/{quote(tag, safe='')}")
+    if release is None:
+        return False
+    require(
+        isinstance(release, dict) and release.get("tag_name") == tag,
+        "Invalid release response for " + tag,
+    )
+    return release.get("draft") is False
+
+
 def closed_push_cycle(gh: GitHub, base: str, kind: str) -> JSONObject | None:
     """Stop automatic betas for an occupied stable version before any build."""
     if kind != "push":
