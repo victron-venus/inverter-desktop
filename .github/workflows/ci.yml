@@ -260,7 +260,7 @@ jobs:
           fi
           # The fixture pairs the CLI with the Python runtime's OpenSSL. The
           # Windows image moved its bundled CLI to 4.x and no longer ships a 3.x
-          # CLI, so select an installed one or install the pinned package.
+          # CLI, so select an installed one or install the pinned MSI.
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             if ! "$DESKTOP_TLS_OPENSSL" version | grep -q '^OpenSSL 3\.'; then
               for candidate in \
@@ -274,8 +274,22 @@ jobs:
               done
             fi
             if ! "$DESKTOP_TLS_OPENSSL" version | grep -q '^OpenSSL 3\.'; then
-              choco install openssl --version=3.6.2 --no-progress -y >&2
-              DESKTOP_TLS_OPENSSL="/c/Program Files/OpenSSL-Win64/bin/openssl.exe"
+              # Chocolatey's 3.x packages point at slproweb files that were removed
+              # upstream; install the pinned Light MSI directly and verify its digest.
+              powershell -NoProfile -Command '
+                $ErrorActionPreference = "Stop"
+                $msi = Join-Path $env:RUNNER_TEMP "Win64OpenSSL_Light-3_6_5.msi"
+                Invoke-WebRequest -Uri "https://slproweb.com/download/Win64OpenSSL_Light-3_6_5.msi" -OutFile $msi
+                $hash = (Get-FileHash -Algorithm SHA256 $msi).Hash.ToLower()
+                if ($hash -ne "47954f4bd417f0adcb653ee03d4a0e0ce8d75709e386caed88a6f40db1be59a7") { throw "OpenSSL MSI digest mismatch: $hash" }
+                Start-Process msiexec.exe -Wait -ArgumentList @("/i", $msi, "/qn", "/norestart", "INSTALLDIR=C:\OpenSSL3")
+              '
+              for installed in "/c/OpenSSL3/bin/openssl.exe" "/c/Program Files/OpenSSL-Win64/bin/openssl.exe"; do
+                if [[ -x "$installed" ]] && "$installed" version | grep -q '^OpenSSL 3\.'; then
+                  DESKTOP_TLS_OPENSSL="$installed"
+                  break
+                fi
+              done
             fi
           fi
           if ! "$DESKTOP_TLS_OPENSSL" version | grep -q '^OpenSSL 3\.'; then
@@ -351,7 +365,7 @@ jobs:
           DESKTOP_TLS_PYTHON="$(python -c 'import sys; sys.stdout.write(sys.executable)')"
           DESKTOP_TLS_OPENSSL="$(python -c 'import shutil, sys; p = shutil.which("openssl"); sys.stdout.write(p or ""); sys.exit(p is None)')"
           # Match the CLI major to the Python runtime the probe exercises. The
-          # Windows image now ships only OpenSSL 4, so install the pinned 3.x.
+          # Windows image now ships only OpenSSL 4, so install the pinned 3.x MSI.
           if ! "$DESKTOP_TLS_OPENSSL" version | grep -q '^OpenSSL 3\.'; then
             for candidate in \
               "/c/Program Files/Git/usr/bin/openssl.exe" \
@@ -364,8 +378,22 @@ jobs:
             done
           fi
           if ! "$DESKTOP_TLS_OPENSSL" version | grep -q '^OpenSSL 3\.'; then
-            choco install openssl --version=3.6.2 --no-progress -y >&2
-            DESKTOP_TLS_OPENSSL="/c/Program Files/OpenSSL-Win64/bin/openssl.exe"
+            # Chocolatey's 3.x packages point at slproweb files that were removed
+            # upstream; install the pinned Light MSI directly and verify its digest.
+            powershell -NoProfile -Command '
+              $ErrorActionPreference = "Stop"
+              $msi = Join-Path $env:RUNNER_TEMP "Win64OpenSSL_Light-3_6_5.msi"
+              Invoke-WebRequest -Uri "https://slproweb.com/download/Win64OpenSSL_Light-3_6_5.msi" -OutFile $msi
+              $hash = (Get-FileHash -Algorithm SHA256 $msi).Hash.ToLower()
+              if ($hash -ne "47954f4bd417f0adcb653ee03d4a0e0ce8d75709e386caed88a6f40db1be59a7") { throw "OpenSSL MSI digest mismatch: $hash" }
+              Start-Process msiexec.exe -Wait -ArgumentList @("/i", $msi, "/qn", "/norestart", "INSTALLDIR=C:\OpenSSL3")
+            '
+            for installed in "/c/OpenSSL3/bin/openssl.exe" "/c/Program Files/OpenSSL-Win64/bin/openssl.exe"; do
+              if [[ -x "$installed" ]] && "$installed" version | grep -q '^OpenSSL 3\.'; then
+                DESKTOP_TLS_OPENSSL="$installed"
+                break
+              fi
+            done
           fi
           if ! "$DESKTOP_TLS_OPENSSL" version | grep -q '^OpenSSL 3\.'; then
             echo "No OpenSSL 3 CLI is available for the TLS fixtures" >&2
