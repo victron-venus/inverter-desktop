@@ -734,6 +734,26 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         self.assertFalse(rc.EVIDENCE.exists())
 
 
+    def test_stale_candidate_for_a_published_base_is_a_clean_skip(self):
+        lifecycle.prepare(self.args)
+        self.build_current()
+        self.gh.releases[99] = {
+            "id": 99,
+            "tag_name": "v1.2.3",
+            "target_commitish": SHA,
+            "draft": False,
+            "prerelease": False,
+            "html_url": f"https://github.com/{REPO}/releases/tag/v1.2.3",
+            "updated_at": "2026-09-12T01:00:00Z",
+        }
+        ledger = copy.deepcopy(self.gh.ledger)
+        result = lifecycle.publish_versioned(self.args)
+        self.assertEqual(result["status"], "superseded")
+        self.assertEqual(result["tag"], "v1.2.3")
+        self.assertEqual(self.gh.writes, [])
+        self.assertEqual(self.gh.ledger, ledger)
+        self.assertFalse(rc.EVIDENCE.exists())
+
     def test_complete_current_attempt_packages_publish_normally(self):
         self.gh.runs[99]["run_attempt"] = 2
         os.environ["GITHUB_RUN_ATTEMPT"] = "2"
