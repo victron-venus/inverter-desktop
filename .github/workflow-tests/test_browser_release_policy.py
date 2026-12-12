@@ -28,17 +28,31 @@ class BrowserReleasePolicyTests(unittest.TestCase):
 
     def test_release_planner_event_mapping_is_explicit(self):
         source = ast.parse((ROOT / "scripts/release_versioned.py").read_text())
-        prepare = next(node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == "prepare")
-        branch = next(node for node in prepare.body if isinstance(node, ast.If))
+        resolve = next(node for node in source.body
+                       if isinstance(node, ast.FunctionDef) and node.name == "_release_channel")
         actual = {}
-        for _ in range(2):
-            self.assertEqual(ast.unparse(branch.test.left), "kind")
-            self.assertIsInstance(branch.test.ops[0], ast.Eq)
-            assignment = branch.body[0]
+        for node in ast.walk(resolve):
+            if not (isinstance(node, ast.If) and isinstance(node.test, ast.Compare)):
+                continue
+            left = node.test.left
+            if not (isinstance(left, ast.Name) and left.id == "kind"):
+                continue
+            self.assertIsInstance(node.test.ops[0], ast.Eq)
+            assignment = node.body[0]
             self.assertEqual(ast.unparse(assignment.targets[0]), "channel")
-            actual[ast.literal_eval(branch.test.comparators[0])] = ast.literal_eval(assignment.value)
-            branch = branch.orelse[0]
+            actual[ast.literal_eval(node.test.comparators[0])] = ast.literal_eval(assignment.value)
         self.assertEqual(actual, {"schedule": "nightly", "push": "beta"})
+        fallback = [node for node in ast.walk(resolve)
+                    if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                    and ast.unparse(node.value) == "inputs.get('channel')"]
+        self.assertTrue(fallback, "dispatch must take the requested channel explicitly")
+        prepare = next(node for node in source.body
+                       if isinstance(node, ast.FunctionDef) and node.name == "prepare")
+        resolved = next(node for node in ast.walk(prepare)
+                        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                        and ast.unparse(node.value.func) == "_release_channel")
+        self.assertEqual(ast.unparse(resolved.targets[0]), "channel")
+        self.assertEqual([ast.unparse(argument) for argument in resolved.value.args], ["inputs", "kind"])
 
     def test_browser_route_remains_required_and_channel_selection_is_explicit(self):
         browser = workflow("ci.yml")["jobs"]["browser-compatibility"]
