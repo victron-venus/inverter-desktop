@@ -121,5 +121,8 @@
       "codeql.yml",
       "cargo-deny.yml"
     ]
+  },
+  "release_concurrency": {
+    "queue": "single"
   }
 }
