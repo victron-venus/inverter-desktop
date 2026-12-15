@@ -88,7 +88,7 @@
     "active": true,
     "targets": "all",
     "iOS": {
-      "bundleVersion": "2.5.42"
+      "bundleVersion": "0.0.0"
     },
     "icon": [
       "icons/icon.icns",
@@ -113,8 +113,8 @@
           "y": 170
         }
       },
-      "bundleVersion": "2.5.42"
+      "bundleVersion": "0.0.0"
     }
   },
-  "version": "2.5.55"
+  "version": "0.0.0-state"
 }
