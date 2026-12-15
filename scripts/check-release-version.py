@@ -5,11 +5,12 @@
 # pylint: disable=invalid-name
 
 import json
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
-from version_plan import check_base_versions, validate_plan
+import version_state
+from version_plan import validate_plan
 
 
 def check_release_version(root, version, channel):
@@ -19,7 +20,9 @@ def check_release_version(root, version, channel):
     policy = json.loads((root / ".release-policy.json").read_text())
     if channel == "stable" and policy["versioning"]["promotion"] != "final-build":
         raise ValueError("Stable builds require the final-build promotion profile")
-    check_base_versions(root, policy, version)
+    if version_state.base_version(root, policy) != version:
+        raise ValueError("Requested version is not the committed base version")
+    version_state.check(root, policy)
     plan_path = root / ".release-plan.json"
     if plan_path.exists():
         plan = json.loads(plan_path.read_text())
