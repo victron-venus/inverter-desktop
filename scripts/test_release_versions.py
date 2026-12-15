@@ -1,25 +1,25 @@
 """Exercise this application's version projections and packaged metadata checks."""
 
-import importlib.util
 import hashlib
+import importlib.util
 import json
 import os
-from pathlib import Path
-import plistlib
 import platform
+import plistlib
 import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
-from contextlib import chdir
-from unittest.mock import patch
 import zipfile
+from contextlib import chdir
+from pathlib import Path
+from unittest.mock import patch
 
+import tomllib
+import version_state
 from ios_version import sync_plist, verify_ipa
 from version_plan import (
-    check_base_versions,
     create_plan,
     projected_value,
     sync_versions,
@@ -48,13 +48,17 @@ class ReleaseVersionTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         self.policy = json.loads((ROOT / ".release-policy.json").read_bytes())
-        self.base = json.loads((ROOT / "package.json").read_bytes())["version"]
         self.build = self.policy["versioning"]["build_number_floor"] + 1
-        for name in {item["path"] for item in self.policy["versioning"]["files"]}:
+        paths = {item["path"] for item in self.policy["versioning"]["files"]}
+        authored = (self.policy.get("version_state") or {}).get("file")
+        if authored:
+            paths.add(authored)
+        for name in paths:
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, target)
         (self.root / ".release-policy.json").write_text(json.dumps(self.policy))
+        self.base = version_state.base_version(self.root, self.policy)
         self.sha = "a" * 40
 
     def plan(self, channel="beta", sequence=3, number=None):
@@ -67,7 +71,7 @@ class ReleaseVersionTests(unittest.TestCase):
         self,
     ):
         """Keep full candidate identity while projecting native numeric fields."""
-        check_base_versions(self.root, self.policy)
+        version_state.check(self.root, self.policy)
         plan = self.plan()
         sync_versions(self.root, self.policy, plan)
         sync_versions(self.root, self.policy, plan, check=True)
