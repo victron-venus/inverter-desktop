@@ -50,7 +50,8 @@ async fn status(
         .await
 }
 
-fn tls_transport() -> Result<Transport, &'static str> {
+/// Load the platform trust store and build the TLS transport every camera worker uses.
+pub fn tls_transport() -> Result<Transport, &'static str> {
     let certificates = rustls_native_certs::load_native_certs();
     let mut roots = rustls::RootCertStore::empty();
     for certificate in certificates.certs {
@@ -61,9 +62,13 @@ fn tls_transport() -> Result<Transport, &'static str> {
     if roots.is_empty() {
         return Err("no trusted TLS certificates available");
     }
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| "cannot initialize supported TLS versions")?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     Ok(Transport::tls_with_config(TlsConfiguration::Rustls(
         Arc::new(config),
     )))
