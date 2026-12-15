@@ -3,15 +3,13 @@ use crate::{
     frigate::{ClipEvents, MotionEvents, MAX_PAYLOAD_BYTES},
     wire::Output,
 };
+use inverter_camera_common::network::tls_transport;
 use rumqttc::{
     AsyncClient, Event, Incoming, MqttOptions, NetworkOptions, Outgoing, QoS, SubAck,
-    SubscribeReasonCode, TlsConfiguration, Transport,
+    SubscribeReasonCode, Transport,
 };
 use serde_json::json;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Default)]
 struct NotificationBudget {
@@ -44,25 +42,6 @@ async fn status(output: &Output, value: &str, tone: &str) -> Result<(), &'static
             "presentation":[{"kind":"connection","id":"frigate-mqtt","title":"Frigate MQTT","connected":value=="Connected"}]
         }))
         .await
-}
-
-fn tls_transport() -> Result<Transport, &'static str> {
-    let certificates = rustls_native_certs::load_native_certs();
-    let mut roots = rustls::RootCertStore::empty();
-    for certificate in certificates.certs {
-        roots
-            .add(certificate)
-            .map_err(|_| "cannot load trusted TLS certificates")?;
-    }
-    if roots.is_empty() {
-        return Err("no trusted TLS certificates available");
-    }
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Transport::tls_with_config(TlsConfiguration::Rustls(
-        Arc::new(config),
-    )))
 }
 
 fn options(config: &Configuration, transport: Transport) -> MqttOptions {
