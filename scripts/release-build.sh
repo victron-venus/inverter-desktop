@@ -9,7 +9,7 @@ if [[ ! -f .release-plan.json ]]; then
   exit 1
 fi
 python3 scripts/check-release-version.py "$VERSION" "$CHANNEL"
-python3 scripts/version_plan.py sync --plan .release-plan.json
+python3 scripts/apply_release_plan.py --root . --plan .release-plan.json
 export RELEASE_VERSION="$VERSION" RELEASE_CHANNEL="$CHANNEL"
 mkdir -p release-output
 pnpm tauri build --ci
