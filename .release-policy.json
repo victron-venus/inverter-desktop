@@ -80,7 +80,7 @@
       }
     ],
     "build_number_floor": 2005042,
-    "toolkit_revision": "2cdf603f9933740252f038af4218c2a2547aa6a3",
+    "toolkit_revision": "8a845706d8698e46fc3edc67cd7b8b2ce30f54de",
     "required_build_receipts": [
       "release-inputs-aarch64-apple-darwin.json",
       "release-inputs-android.json",
@@ -98,9 +98,9 @@
   ],
   "single_entry_ci": true,
   "release_notes": "CHANGELOG.md",
-  "toolkit_revision": "edba69c6d76e8b5b6fd74f495d30651faf58e83a",
+  "toolkit_revision": "8a845706d8698e46fc3edc67cd7b8b2ce30f54de",
   "fuzzing": {
-    "toolkit_ref": "2cdf603f9933740252f038af4218c2a2547aa6a3"
+    "toolkit_ref": "8a845706d8698e46fc3edc67cd7b8b2ce30f54de"
   },
   "change_scope": {
     "documentation_paths": [
@@ -129,5 +129,8 @@
     "mobile.yml": {
       "run-ios-build": "${{ needs.scope.outputs.run != 'false' || needs.scope.outputs.reason != 'documentation-only' }}"
     }
+  },
+  "version_state": {
+    "file": "VERSION"
   }
 }
