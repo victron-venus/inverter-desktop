@@ -466,14 +466,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "inverter-frigate-worker"
-version = "0.4.1"
+name = "inverter-camera-common"
+version = "0.1.0"
 dependencies = [
  "inverter-worker-protocol",
- "percent-encoding",
  "rumqttc-v4-next",
  "rustls",
  "rustls-native-certs",
+ "serde_json",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "inverter-frigate-worker"
+version = "0.4.1"
+dependencies = [
+ "inverter-camera-common",
+ "inverter-worker-protocol",
+ "percent-encoding",
+ "rumqttc-v4-next",
  "semver",
  "serde",
  "serde_json",

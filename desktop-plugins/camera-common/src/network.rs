@@ -50,7 +50,8 @@ async fn status(
         .await
 }
 
-fn tls_transport() -> Result<Transport, &'static str> {
+/// Load the platform trust store and build the TLS transport every camera worker uses.
+pub fn tls_transport() -> Result<Transport, &'static str> {
     let certificates = rustls_native_certs::load_native_certs();
     let mut roots = rustls::RootCertStore::empty();
     for certificate in certificates.certs {
