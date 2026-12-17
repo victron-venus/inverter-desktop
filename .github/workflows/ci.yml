@@ -15,7 +15,7 @@ concurrency:
 jobs:
   browser-compatibility:
     name: Desktop browser acceptance
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@89b4bf4acc70d715ee546e264a837f18adbc4add # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@6340be591c49134cf3dbf4d00959ef54c6edb6eb # main
     permissions:
       contents: read
     with:
