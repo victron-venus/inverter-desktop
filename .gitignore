@@ -84,7 +84,6 @@ release.keystore
 # Release scripts (local only)
 release.sh
 release.txt
-C*.md
 .github/secrets/ANDROID_KEYSTORE_BASE64
 *.backup
 
@@ -103,5 +102,4 @@ C*.md
 
 # Disposable real-browser acceptance evidence.
 .compatibility/
-A*S.md
 installTorrServerMac.sh
