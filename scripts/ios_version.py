@@ -54,6 +54,15 @@ def verify_ipa(path, version, build_version=None, release_version=None):
                 raise ValueError(f"Packaged {key}={info.get(key)!r}; expected {value}")
 
 
+def read_plan(path, root=None):
+    """Read a release plan only where the workflow that passes the path runs."""
+    workspace = (Path.cwd() if root is None else Path(root)).resolve()
+    target = path.resolve()
+    if not target.is_relative_to(workspace):
+        raise ValueError(f"Release plan escapes the workspace: {path}")
+    return json.loads(target.read_text(encoding="utf-8"))
+
+
 def main():
     """Apply or verify versions using explicit artifact paths."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -72,7 +81,7 @@ def main():
         # pylint: disable-next=import-outside-toplevel
         from version_plan import validate_plan, projected_value
 
-        plan = validate_plan(json.loads(args.plan.read_text(encoding="utf-8")))
+        plan = validate_plan(read_plan(args.plan))
         if plan["base_version"] != args.version:
             raise ValueError("iOS version does not match release plan")
         build_version = projected_value(plan, {"value": "apple-build"})

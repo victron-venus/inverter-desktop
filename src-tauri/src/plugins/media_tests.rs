@@ -694,6 +694,9 @@ async fn ranges_are_window_bound_bounded_and_revoked_immediately() {
         .try_submit(request(&base, generation.clone()))
         .unwrap();
     let clip = ready(&mut events).await;
+    // A failed transfer is still Ready with zero bytes, which would make every
+    // range assertion below pass for the wrong reason; name it here instead.
+    assert_eq!(clip.error, None, "the oversized clip must transfer intact");
     assert!(service.window_ready(&clip.media_id, &clip.window_label));
     assert!(matches!(
         service
@@ -701,12 +704,14 @@ async fn ranges_are_window_bound_bounded_and_revoked_immediately() {
             .await,
         Err(MediaError::NotFound)
     ));
-    assert!(matches!(
-        service
-            .read_range(&clip.media_id, &clip.window_label, None, false)
-            .await,
-        Err(MediaError::RangeRequired)
-    ));
+    let unbounded = service
+        .read_range(&clip.media_id, &clip.window_label, None, false)
+        .await
+        .map(|range| (range.status, range.content_length));
+    assert!(
+        matches!(unbounded, Err(MediaError::RangeRequired)),
+        "an unbounded GET of an oversized clip must be refused: {unbounded:?}"
+    );
     let head = service
         .read_range(&clip.media_id, &clip.window_label, None, true)
         .await
