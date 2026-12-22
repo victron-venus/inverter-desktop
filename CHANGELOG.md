@@ -2,6 +2,80 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.5.56] - Unreleased
+
+### Changed
+
+- fix(release): keep the iOS plan inside the workspace and name a failed clip transfer (#904)
+- ci: render the toolkit pin at 15f3990e (#903)
+- chore(deps): update application dependencies (#884)
+- ci: render the toolkit pin at 9b25982f (#901)
+- chore(deps): update univer to v1.6.3 (#898)
+- chore(deps): update commitlint to v21.3.0 (#896)
+- chore(deps): update github actions and reusable workflows (#894)
+- ci: render the toolkit pin at e8b0536b (#895)
+- ci: render the toolkit pin at cb4d137b (#893)
+- ci: render the toolkit pin at f54b96a9 (#892)
+- ci: render the toolkit pin at 16fa162d (#891)
+- ci: render the toolkit pin at 938ad185 (#890)
+- chore: stop an ignore wildcard from hiding real documents (#889)
+- ci: render the toolkit pin at fb307909 (#888)
+- ci: render the toolkit pin at ef16a77c (#887)
+- ci: render the toolkit pin at 9a977edb (#886)
+- ci: render the toolkit pin at 519b64d2 (#885)
+- ci: render the toolkit pin at 4f9519d2 (#883)
+- ci: render the toolkit pin at 193c1c98 (#882)
+- ci: render the toolkit pin at 5dbab6f5 (#881)
+- chore(deps): update application dependencies (#880)
+- ci: render the toolkit pin at 83e3e723 (#878)
+- ci: render the toolkit pin at 6340be59 (#877)
+- ci: render at toolkit 89b4bf4a (#876)
+- chore(deps): update github actions and reusable workflows (#875)
+- chore(deps): update github actions and reusable workflows (#874)
+- chore(deps): update application dependencies (#873)
+- chore(deps): update github actions and reusable workflows (#872)
+- ci(scorecard): take the scanner toolchain from the module it builds (#871)
+- ci: render at toolkit 4ca9fd7b (six-tier runner ladder) (#870)
+- ci: re-vendor onto the 955981c5 toolkit and its bundles (#869)
+- build: apply a frozen plan with the command that owns both tree shapes (#868)
+- fix(ci): restore a release number to every non-release build (#867)
+- ci: re-vendor onto the f4e4630b toolkit and its bundles (#866)
+- ci: re-render the release engine at the merged toolkit revision (#865)
+- chore(deps): update application dependencies (#864)
+- build(release): re-render the toolkit and apply the plan with one command (#863)
+- build(release): carry one authored version and placeholders (#862)
+- ci: record the toolkit revision the workflows run (#861)
+- chore(deps): update github actions and reusable workflows (#860)
+- chore(deps): update github actions and reusable workflows (#859)
+- chore(ci): move the toolkit pin to 4978df4 (#858)
+- chore(ci): render the release tooling from the current toolkit revision (#857)
+- ci: reuse one OpenSSL 3 pattern in the TLS policy steps (#856)
+- ci(sonar): exclude the vendored crates from duplication only (#855)
+- chore(ci): render the release tooling from the current toolkit revision (#854)
+- ci: move the vendored toolkit files to the current revision (#853)
+- ci: align the remaining toolkit callers with the recorded revision
+- fix(ci): restore the iOS scope input and follow the planner mapping (#852)
+- chore(ci): retarget local workflow toolkit pins to current revision (#851)
+- ci: declare the single-entry release queue and re-render the toolkit (#850)
+- fix(deps): regenerate the Cargo locks that still pinned serde 1.0.229 (#847)
+- ci: declare the single-entry release queue and re-render the toolkit (#849)
+- chore(ci): sync the generated workflows to the current toolkit (#848)
+- chore(ci): pin the v0.1.17 toolkit revision and re-render (#845)
+- chore(ci): pin the released toolkit revision and add the vendored drift check (#843)
+- fix: return the engine handle through the trait instead of casting (#834)
+- chore(deps): update application dependencies (#827)
+- chore(deps): update github actions and reusable workflows (#838)
+- ci(sonar): scope the vendored TLS verifier duplication (#842)
+- and 3 further commit(s) between `v2.5.55` and the default branch.
+
+### Upgrade
+
+TODO(release-owner)
+
+### Security
+
+TODO(release-owner)
+
 ## [2.5.55] - 2026-11-02
 
 ### Changed
