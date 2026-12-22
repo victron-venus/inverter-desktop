@@ -139,7 +139,8 @@ The retirement path was rechecked on 6 December 2026 and is still incomplete:
 
 The locked graph is therefore unchanged: `zbus` 5.16.0 and 6.3.0, `zvariant` and
 `zvariant_derive` 5.12.0, `zbus_names` 4.3.2, `secret-service` 5.1.0, keyring
-store 1.0.0, `keyring` 4.2.0 and `notify-rust` 4.19.0 remain exact and mandatory.
+store 1.0.0, `keyring` 4.2.0 and `notify-rust` 4.19.1 (reviewed again on
+22 December 2026) remain exact and mandatory.
 Only the deadline changes. The advisory classification/remediation checks, the
 exact-version and multiplicity checks, registry sources, the two unrelated ignores
 and both Cargo Deny configurations are untouched, so any dependency, advisory or
@@ -155,6 +156,28 @@ classification/remediation, dependency inventory or exception list still fails
 before the new deadline; reaching the deadline fails even if all other inputs
 remain unchanged. Another extension requires a new explicit review
 and decision and must not happen silently.
+
+### Dependency review on 22 December 2026 (UTC)
+
+The application dependency update moved `notify-rust` from 4.19.0 to 4.19.1 and the
+guard failed closed as designed with `RustSec deferral rejected: Review deferral
+after dependency change: notify-rust@4.19.0`. The patch release was reviewed rather
+than excluded:
+
+- its manifest still declares `zbus = { version = "6", … }`, so the Linux transport
+  keeps the same maintained zbus 6 path, and the lockfile still selects `zbus` and
+  `zbus_macros` 6.3.0 for it;
+- upstream changes are the `fix(zbus): do not lose signals while waiting for an
+  action` fix, a replacement of deprecated `zvariant` types, `futures-lite` 2.7 and
+  `mac-notification-sys` 0.6.16;
+- every other guarded parent is untouched: `zbus` 5.16.0 still arrives through
+  `tauri-plugin-notification` 2.8.1, `tauri-plugin-opener` 2.7.3 and
+  `secret-service` 5.1.0 with keyring store 1.0.0.
+
+Only the reviewed `notify-rust` patch level changes; the exact-version table records
+4.19.1, and the deadline, advisory classification/remediation checks, exception list
+and both Cargo Deny configurations are unchanged. This review does not claim a
+physical notification delivery test.
 
 [`scripts/check_rustsec_deferrals.py`](../scripts/check_rustsec_deferrals.py) is the
 single source of the deadline and exact reviewed dependency versions. Cargo Deny

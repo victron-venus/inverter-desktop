@@ -26,7 +26,7 @@ LOCKED_VERSIONS = {
     "zbus_names": "4.3.2",
     "zbus": "5.16.0",
     "zbus_macros": "5.16.0",
-    "notify-rust": "4.19.0",
+    "notify-rust": "4.19.1",
     "tauri-plugin-notification": "2.8.1",
     "tauri-plugin-opener": "2.7.3",
     "secret-service": "5.1.0",
