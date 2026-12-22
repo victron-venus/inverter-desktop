@@ -7,7 +7,7 @@ import tempfile
 import unittest
 import zipfile
 
-from ios_version import sync_plist, validate_version, verify_ipa
+from ios_version import read_plan, sync_plist, validate_version, verify_ipa
 
 
 class IOSVersionTests(unittest.TestCase):
@@ -52,6 +52,19 @@ class IOSVersionTests(unittest.TestCase):
                         archive.writestr(name, plistlib.dumps({}))
                 with self.assertRaises(ValueError):
                     verify_ipa(path, '2.5.39')
+
+    def test_release_plan_stays_inside_the_workspace(self):
+        """A caller-supplied plan path may not reach outside the repository."""
+        plan = json.dumps({'version': '2.5.39'})
+        with tempfile.TemporaryDirectory() as workspace, \
+                tempfile.TemporaryDirectory() as other:
+            inside = Path(workspace) / '.release-plan.json'
+            inside.write_text(plan, encoding='utf-8')
+            self.assertEqual(read_plan(inside, workspace)['version'], '2.5.39')
+            outside = Path(other) / '.release-plan.json'
+            outside.write_text(plan, encoding='utf-8')
+            with self.assertRaises(ValueError):
+                read_plan(outside, workspace)
 
     def test_version_must_match_config(self):
         """Reject mismatched metadata and values unsuitable for an iOS release."""
