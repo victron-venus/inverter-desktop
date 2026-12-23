@@ -83,7 +83,7 @@ rust {
 
 val webkitVersion = "1.18.0"
 val appcompatVersion = "1.8.0"
-val activityKtxVersion = "1.13.0"
+val activityKtxVersion = "1.13.1"
 val materialVersion = "1.14.0"
 val lifecycleProcessVersion = "2.11.1"
 val junitVersion = "4.13.2"
