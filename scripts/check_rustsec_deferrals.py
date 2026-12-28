@@ -20,12 +20,12 @@ DEFERRALS = {
 }
 # Review the deferral again whenever any part of these dependency paths changes.
 LOCKED_VERSIONS = {
-    "zvariant": "5.12.0",
-    "zvariant_derive": "5.12.0",
-    "zvariant_utils": "3.4.0",
-    "zbus_names": "4.3.2",
-    "zbus": "5.16.0",
-    "zbus_macros": "5.16.0",
+    "zvariant": "5.15.1",
+    "zvariant_derive": "5.15.1",
+    "zvariant_utils": "4.2.0",
+    "zbus_names": "4.3.5",
+    "zbus": "5.19.1",
+    "zbus_macros": "5.19.1",
     "notify-rust": "4.19.1",
     "tauri-plugin-notification": "2.8.1",
     "tauri-plugin-opener": "2.7.3",
@@ -34,8 +34,9 @@ LOCKED_VERSIONS = {
     "keyring": "4.2.0",
 }
 # notify-rust 4.19 uses maintained zbus 6, while Tauri and Secret Service
-# still require the exact reviewed zbus 5 path. Both copies remain mandatory.
-PARALLEL_VERSIONS = {"zbus": ("6.3.0",), "zbus_macros": ("6.3.0",)}
+# still require the exact reviewed zbus 5 path. Both copies remain mandatory,
+# and both carry the RUSTSEC-2026-0724 fix.
+PARALLEL_VERSIONS = {"zbus": ("6.9.0",), "zbus_macros": ("6.9.0",)}
 EXISTING_IGNORES = {"RUSTSEC-2026-0192", "RUSTSEC-2024-0370"}
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 

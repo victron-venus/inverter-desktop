@@ -165,8 +165,8 @@ class RustSecDeferralTests(unittest.TestCase):
         path = self.root / "src-tauri/Cargo.lock"
         self.rewrite(
             path,
-            f'name = "zvariant"\nversion = "5.12.0"\nsource = "{GUARD.REGISTRY}"',
-            'name = "zvariant"\nversion = "5.12.0"\nsource = "git+https://example.invalid"',
+            f'name = "zvariant"\nversion = "5.15.1"\nsource = "{GUARD.REGISTRY}"',
+            'name = "zvariant"\nversion = "5.15.1"\nsource = "git+https://example.invalid"',
         )
         with self.assertRaisesRegex(ValueError, "dependency change"):
             self.validate()

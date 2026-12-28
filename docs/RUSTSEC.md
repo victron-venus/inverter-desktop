@@ -223,3 +223,16 @@ The app and Home Assistant worker lockfiles retain `quinn-proto` 0.11.19 and
 receive-loop issue ([RUSTSEC-2026-0538](https://rustsec.org/advisories/RUSTSEC-2026-0538.html)).
 Preserve these minimum patch levels when regenerating either lockfile. The
 required audit continues to reject vulnerable dependencies.
+
+## zbus security patch (RUSTSEC-2026-0724)
+
+RustSec published [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html)
+on 26 December 2026. An unknown message header can stop zbus from reading its
+D-Bus connection. The patched ranges are `^5.19.1` and `>=6.9.0`.
+
+On 28 December 2026 the lockfile was refreshed to `zbus` and `zbus_macros`
+5.19.1 and 6.9.0, with the zbus 5 path using `zvariant` and `zvariant_derive`
+5.15.1, `zvariant_utils` 4.2.0 and `zbus_names` 4.3.5. The exact reviewed
+inventory in `scripts/check_rustsec_deferrals.py` records these patch levels.
+The three unmaintained-crate deferrals and the two unrelated ignores are
+unchanged, and no new advisory exception was added.
