@@ -168,6 +168,37 @@ class FixtureSubprocess:
             images.append((path, entities))
         return images
 
+    def registry_safety_state(self, images):
+        """Bind the owned record and foreign claims, ignoring unrelated changes."""
+        owned = [entities for path, entities in images if path == self.image]
+        if len(owned) > 1:
+            raise UnsafeRetry("registry has ambiguous owned image record")
+        entities = owned[0] if owned else []
+        devices = tuple(sorted(
+            (
+                entity["dev-entry"],
+                entity.get("content-hint", ""),
+                str(canonical(entity["mount-point"])) if "mount-point" in entity else "",
+            )
+            for entity in entities
+        ))
+        roots = {re.match(r"/dev/disk[0-9]+", entity["dev-entry"])[0] for entity in entities}
+        mounts = {canonical(entity["mount-point"]) for entity in entities
+                  if "mount-point" in entity}
+        foreign = []
+        for path, other in images:
+            if path == self.image:
+                continue
+            if path.exists() and os.path.samefile(path, self.image):
+                foreign.append((str(path), "alias"))
+            elif any(re.match(r"/dev/disk[0-9]+", entity["dev-entry"])[0] in roots
+                     for entity in other):
+                foreign.append((str(path), "device"))
+            elif any("mount-point" in entity and canonical(entity["mount-point"]) in mounts
+                     for entity in other):
+                foreign.append((str(path), "mount"))
+        return bool(owned), devices, tuple(sorted(foreign))
+
     def registry_clear(self, mount, deadline, *, recover_partial=False):
         images = self.registry_images(deadline)
         for path, entities in images:
@@ -256,7 +287,8 @@ class FixtureSubprocess:
         deadline = self.clock() + 60 if deadline is None else deadline
         images = self.registry_images(deadline)
         recovery = recovery_registry is not None
-        if recovery and images != recovery_registry:
+        if (recovery and self.registry_safety_state(images)
+                != self.registry_safety_state(recovery_registry)):
             raise UnsafeRetry("partial APFS fixture registry changed before recovery")
         if (not recovery and self.attempted_mounts
                 and self.attempted_mounts.issubset(self.completed_detach_mounts)):
@@ -305,7 +337,8 @@ class FixtureSubprocess:
         elif not mounts or (len(mounts) == 1 and not next(iter(mounts)).is_mount()):
             if len(roots) == 2 and len(entities) == 4 and not mounts:
                 target = self.apfs_backing_device(entities, deadline)
-                if self.registry_images(deadline) != images:
+                if (self.registry_safety_state(self.registry_images(deadline))
+                        != self.registry_safety_state(images)):
                     raise UnsafeRetry("partial APFS fixture registry changed during observation")
                 if self.apfs_backing_device(entities, deadline) != target:
                     raise UnsafeRetry("partial APFS fixture backing changed during observation")

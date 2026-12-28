@@ -377,6 +377,48 @@ class FixtureAttachRetryTests(unittest.TestCase):
         for _, options, at in self.calls:
             self.assertLessEqual(options["timeout"], 60 - at)
 
+    def test_partial_apfs_recovery_ignores_unrelated_registry_changes(self):
+        base = self.apfs_registry()
+        other = {
+            "image-path": str(self.root / "unrelated.dmg"),
+            "system-entities": [{"dev-entry": "/dev/disk88"}],
+        }
+        with_other = {"images": base["images"] + [other]}
+        self.failures = [self.error()]
+        self.registries = [base, base, with_other, {"images": [other]}, {"images": []}]
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual([c[0] for c in self.calls_for("detach")],
+                         [["/usr/bin/hdiutil", "detach", "/dev/disk99"]])
+        self.assertIn("recovered on attempt 2", self.log.getvalue())
+
+    def test_partial_apfs_recovery_accepts_reordered_owned_entities(self):
+        base = self.apfs_registry()
+        reordered = {"images": [{
+            "image-path": str(self.image),
+            "system-entities": list(reversed(base["images"][0]["system-entities"])),
+        }]}
+        self.failures = [self.error()]
+        self.registries = [base, base, reordered, {"images": []}, {"images": []}]
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual([c[0] for c in self.calls_for("detach")],
+                         [["/usr/bin/hdiutil", "detach", "/dev/disk99"]])
+        self.assertIn("recovered on attempt 2", self.log.getvalue())
+
+    def test_partial_apfs_recovery_rejects_owned_registry_drift(self):
+        base = self.apfs_registry()
+        drifted = self.apfs_registry()
+        drifted["images"][0]["system-entities"][2]["dev-entry"] = "/dev/disk101"
+        drifted["images"][0]["system-entities"][3]["dev-entry"] = "/dev/disk101s1"
+        failure = self.error()
+        self.failures = [failure]
+        self.registries = [base, base, drifted]
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            self.invoke()
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(self.calls_for("detach"), [])
+        self.assertIn("partial APFS fixture registry changed during observation",
+                      caught.exception.__notes__[0])
+
     def test_partial_apfs_rejects_unbound_multistore_physical_or_changed_devices(self):
         for change in (lambda d: d.update(APFSPhysicalStores=[]),
                        lambda d: d.update(APFSPhysicalStores=[{"APFSPhysicalStore": "disk88s1"}]),
