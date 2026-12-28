@@ -23,7 +23,10 @@ The existing CI reusable workflow selects the explicit
 requests, pushes and beta releases: the five current-browser checks plus
 Windows 2022 / Firefox 153 (Playwright 1.62.1). The latter retains coverage for a
 historical browser that timed out while acknowledging a theme click even though
-the application had persisted the new theme. Scheduled source audits, manual
+the application had persisted the new theme. The required macOS WebKit target
+runs on the explicit `macos-15-intel` runner; toolkit admission treats ARM and
+Intel macOS as the same OS slot, and the same WebKit generation and scenarios
+are exercised. Scheduled source audits, manual
 audits without a release channel and RC runs use the full 35-target
 inventory: three pinned generations of Chromium, Firefox and WebKit on Linux,
 Windows and macOS, plus installed Chrome/Edge channels. The release/quality gate

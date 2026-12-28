@@ -20,7 +20,8 @@ permissions:
 jobs:
   ios:
     if: ${{ github.event_name == 'workflow_dispatch' || inputs.run-ios-build }}
-    runs-on: macos-latest
+    # Build the arm64 archive on the more available Intel macOS image.
+    runs-on: macos-26-intel
     env:
       INVERTER_BUILD_PROFILE: mobile
     steps:

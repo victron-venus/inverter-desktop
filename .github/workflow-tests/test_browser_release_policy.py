@@ -24,7 +24,7 @@ class BrowserReleasePolicyTests(unittest.TestCase):
         required = {(row["os"], row["engine"]) for row in matrix if row["tier"] == "required"}
         self.assertEqual(required, {("ubuntu-latest", "chromium"), ("ubuntu-latest", "firefox"),
                                    ("ubuntu-latest", "webkit"), ("windows-2022", "chromium"),
-                                   ("windows-2022", "firefox"), ("macos-15", "webkit")})
+                                   ("windows-2022", "firefox"), ("macos-15-intel", "webkit")})
 
     def test_release_planner_event_mapping_is_explicit(self):
         source = ast.parse((ROOT / "scripts/release_versioned.py").read_text())
