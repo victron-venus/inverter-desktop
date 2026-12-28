@@ -38,6 +38,40 @@ class MacosRunnerPolicyTests(unittest.TestCase):
         )
         self.assertEqual(self.mobile["jobs"]["ios"]["runs-on"], "macos-26-intel")
 
+    def test_every_macos_browser_target_uses_the_intel_runner(self):
+        rows = [
+            row
+            for row in self.browser_matrix
+            if str(row.get("os", "")).startswith("macos")
+        ]
+        self.assertEqual(len(rows), 11)
+        self.assertEqual({row["os"] for row in rows}, {"macos-15-intel"})
+        for row in rows:
+            self.assertTrue(row["id"].startswith("macos-15-intel-"), row["id"])
+
+    def test_schedule_and_rc_macos_jobs_share_a_run_scoped_queue(self):
+        condition = (
+            "(github.event_name == 'schedule' || github.event_name == "
+            "'workflow_dispatch')"
+        )
+        jobs = (
+            (self.ci["jobs"]["browser-compatibility"], "macos-browser"),
+            (self.ci["jobs"]["apple-tls"], "macos-apple-tls"),
+            (self.ci["jobs"]["desktop-workers-macos"], "macos-workers"),
+            (self.mobile["jobs"]["ios"], "macos-ios"),
+        )
+        for job, fallback in jobs:
+            concurrency = job["concurrency"]
+            self.assertEqual(concurrency["cancel-in-progress"], False)
+            self.assertEqual(concurrency["queue"], "max")
+            self.assertEqual(
+                concurrency["group"],
+                "${{ "
+                + condition
+                + " && format('macos-gate-{0}-{1}', github.run_id, github.run_attempt) || "
+                + f"format('{fallback}-{{0}}-{{1}}', github.run_id, github.run_attempt) }}}}",
+            )
+
     def test_pull_request_quality_gate_launches_four_macos_jobs(self):
         self.assertEqual(
             self.quality["jobs"]["check-0"]["uses"], "./.github/workflows/ci.yml"

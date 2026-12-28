@@ -22,6 +22,12 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || inputs.run-ios-build }}
     # Build the arm64 archive on the more available Intel macOS image.
     runs-on: macos-26-intel
+    # Serialize with the other macOS jobs on schedule and RC/stable runs so the
+    # full browser matrix and direct macOS jobs share the four-slot cap.
+    concurrency:
+      group: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('macos-gate-{0}-{1}', github.run_id, github.run_attempt) || format('macos-ios-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
+      queue: max
     env:
       INVERTER_BUILD_PROFILE: mobile
     steps:
