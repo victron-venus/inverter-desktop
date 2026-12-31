@@ -358,6 +358,10 @@ jobs:
       cancel-in-progress: false
       queue: max
     timeout-minutes: 45
+    env:
+      # All six worker crates share one target directory so their common
+      # dependencies compile once per profile instead of once per plugin.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/desktop-plugins/target
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
@@ -377,6 +381,8 @@ jobs:
             desktop-plugins/ring -> target
             desktop-plugins/camera-common -> target
             desktop-plugins/worker-protocol -> target
+          cache-targets: false
+          cache-directories: desktop-plugins/target
       - name: Run all desktop worker suites on macOS
         shell: bash
         run: |
@@ -428,7 +434,7 @@ jobs:
           stage() {
             local plugin="$1" binary="$2"
             python scripts/plugins/prepare-plugin-package.py --plugin "$plugin" \
-              --worker "desktop-plugins/$plugin/target/release/$binary" \
+              --worker "desktop-plugins/target/release/$binary" \
               --target "$worker_target" --output "$RUNNER_TEMP/$plugin-package"
           }
           stage frigate inverter-frigate-worker
