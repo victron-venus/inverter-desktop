@@ -58,6 +58,23 @@ jobs:
       - name: Test mobile native boundary verifier
         run: python3 -m unittest discover -s tests -p test_mobile_native_boundary.py
 
+      # Tauri installs xcodegen with Homebrew when it is missing. Homebrew has
+      # no Intel bottles for macOS 26, so brew builds it from source and adds
+      # about six minutes. Use the pinned universal release binary instead.
+      - name: Install xcodegen from its pinned release
+        run: |
+          set -euo pipefail
+          version=2.49.1
+          expected=85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+          zip="$RUNNER_TEMP/xcodegen.zip"
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$zip" "https://github.com/yonaskolb/XcodeGen/releases/download/${version}/xcodegen.zip"
+          echo "${expected}  ${zip}" | shasum -a 256 -c -
+          unzip -q -o "$zip" -d "$RUNNER_TEMP/xcodegen"
+          cp "$RUNNER_TEMP/xcodegen/xcodegen/bin/xcodegen" "$HOME/.local/bin/xcodegen"
+          chmod +x "$HOME/.local/bin/xcodegen"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/xcodegen" --version
       - name: Init iOS project
         env:
           SERVER_ADDR_FILE: ''
@@ -151,7 +168,9 @@ jobs:
           name: inverter-dashboard-ios-v${{ steps.version.outputs.version }}
           path: inverter-dashboard-ios.ipa
 
-    timeout-minutes: 30
+    # libimobiledevice still builds from source on Intel Homebrew when no
+    # bottle exists; keep room for that build plus a cold Rust release build.
+    timeout-minutes: 45
   android:
     permissions:
       contents: read
