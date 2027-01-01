@@ -62,7 +62,7 @@ class MacosRunnerPolicyTests(unittest.TestCase):
         )
         for job, fallback in jobs:
             concurrency = job["concurrency"]
-            self.assertEqual(concurrency["cancel-in-progress"], False)
+            self.assertFalse(concurrency["cancel-in-progress"])
             self.assertEqual(concurrency["queue"], "max")
             self.assertEqual(
                 concurrency["group"],
