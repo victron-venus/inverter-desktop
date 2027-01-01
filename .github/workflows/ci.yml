@@ -16,6 +16,14 @@ jobs:
   browser-compatibility:
     name: Desktop browser acceptance
     uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@6b70855d05f0fc2d731cdc3fd4ee04c05bc4ca3b # v0.1.21-beta.19
+    # On schedule and RC/stable qualification the full browser matrix runs with
+    # max-parallel 4. Share one run-scoped queue with the other macOS jobs so
+    # the account never holds more than those four slots. PR runs keep separate
+    # groups and stay parallel.
+    concurrency:
+      group: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('macos-gate-{0}-{1}', github.run_id, github.run_attempt) || format('macos-browser-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
     with:
@@ -154,6 +162,10 @@ jobs:
     name: Apple TLS trust regressions
     # Native Apple trust on macOS 26; separate release builds retain ARM and Intel.
     runs-on: macos-26-intel
+    concurrency:
+      group: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('macos-gate-{0}-{1}', github.run_id, github.run_attempt) || format('macos-apple-tls-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
+      queue: max
     timeout-minutes: 30
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -206,9 +218,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Run all six worker suites natively on macOS 26 Intel.
-        # Separate ARM release builds do not provide native ARM test coverage.
-        os: [ubuntu-latest, macos-26-intel, windows-latest]
+        # Linux and Windows keep one job per worker suite. The six macOS suites
+        # share one job below so a pull-request gate stays within the account's
+        # five concurrent macOS slots.
+        os: [ubuntu-latest, windows-latest]
         plugin: [frigate, home-assistant, kerberos, ring, camera-common, worker-protocol]
         include:
           - plugin: frigate
@@ -334,6 +347,100 @@ jobs:
           python scripts/plugins/prepare-plugin-package.py --plugin "$PLUGIN" \
             --worker "desktop-plugins/$PLUGIN/target/release/$WORKER_BINARY$worker_suffix" \
             --target "$worker_target" --output "$RUNNER_TEMP/$PLUGIN-package"
+
+  desktop-workers-macos:
+    name: Desktop worker suites (macos-26-intel)
+    # Run all six worker suites natively on macOS 26 Intel in one job. Separate
+    # ARM release builds do not provide native ARM test coverage.
+    runs-on: macos-26-intel
+    concurrency:
+      group: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('macos-gate-{0}-{1}', github.run_id, github.run_attempt) || format('macos-workers-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
+      queue: max
+    timeout-minutes: 45
+    env:
+      # All six worker crates share one target directory so their common
+      # dependencies compile once per profile instead of once per plugin.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/desktop-plugins/target
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy,rustfmt
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            desktop-plugins/frigate -> target
+            desktop-plugins/home-assistant -> target
+            desktop-plugins/kerberos -> target
+            desktop-plugins/ring -> target
+            desktop-plugins/camera-common -> target
+            desktop-plugins/worker-protocol -> target
+          cache-targets: false
+          cache-directories: desktop-plugins/target
+      - name: Run all desktop worker suites on macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          for plugin in frigate home-assistant kerberos ring camera-common worker-protocol; do
+            echo "::group::${plugin}"
+            cargo fmt --manifest-path "desktop-plugins/${plugin}/Cargo.toml" -- --check
+            cargo clippy --locked --manifest-path "desktop-plugins/${plugin}/Cargo.toml" --all-targets -- -D warnings
+            cargo test --locked --manifest-path "desktop-plugins/${plugin}/Cargo.toml" --all-targets
+            echo "::endgroup::"
+          done
+      - name: Set up Python for isolated ha TLS probes and package staging
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Verify ha TLS key policy with disposable certificates
+        shell: bash
+        run: |
+          DESKTOP_TLS_PYTHON="$(python -c 'import sys; sys.stdout.write(sys.executable)')"
+          export DESKTOP_TLS_PYTHON
+          DESKTOP_TLS_OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          export DESKTOP_TLS_OPENSSL
+          "$DESKTOP_TLS_OPENSSL" version
+          export DESKTOP_TLS_PROBE_OUTPUT_DIR="$RUNNER_TEMP/tls-policy-ha"
+          python -c 'import os; from pathlib import Path; assert not Path(os.environ["DESKTOP_TLS_PROBE_OUTPUT_DIR"]).exists(), "stale probe output"'
+          cargo test --locked --manifest-path desktop-plugins/home-assistant/Cargo.toml tls_key_policy -- --ignored --nocapture
+          python -c 'import json, os; from pathlib import Path; p=Path(os.environ["DESKTOP_TLS_PROBE_OUTPUT_DIR"]); names=["ha-rest"]; assert all((p/(n+".json")).is_file() for n in names); assert all(len(json.loads((p/(n+".json")).read_text())["observations"]) == 10 for n in names)'
+      - name: Upload ha TLS probe evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tls-policy-ha-macos
+          path: ${{ runner.temp }}/tls-policy-ha/*.json
+          if-no-files-found: error
+      - name: Build worker packages on macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          for plugin in frigate home-assistant kerberos ring; do
+            cargo build --release --locked --manifest-path "desktop-plugins/${plugin}/Cargo.toml"
+          done
+      - name: Test worker package staging on macOS
+        run: python -m unittest discover -s tests -p 'test_*package.py'
+      - name: Stage the real workers and verify their target headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          worker_target="$(rustc -vV | sed -n 's/^host: //p')"
+          stage() {
+            local plugin="$1" binary="$2"
+            python scripts/plugins/prepare-plugin-package.py --plugin "$plugin" \
+              --worker "desktop-plugins/target/release/$binary" \
+              --target "$worker_target" --output "$RUNNER_TEMP/$plugin-package"
+          }
+          stage frigate inverter-frigate-worker
+          stage home-assistant inverter-home-assistant-worker
+          stage kerberos inverter-kerberos-worker
+          stage ring inverter-ring-worker
 
   windows-packages:
     name: Desktop package lifecycle (Windows)
