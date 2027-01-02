@@ -80,7 +80,7 @@
       }
     ],
     "build_number_floor": 2005042,
-    "toolkit_revision": "6b70855d05f0fc2d731cdc3fd4ee04c05bc4ca3b",
+    "toolkit_revision": "fce928dafb0fc021d2da097d0b3e9f37fdd231b6",
     "required_build_receipts": [
       "release-inputs-aarch64-apple-darwin.json",
       "release-inputs-android.json",
@@ -98,9 +98,9 @@
   ],
   "single_entry_ci": true,
   "release_notes": "CHANGELOG.md",
-  "toolkit_revision": "6b70855d05f0fc2d731cdc3fd4ee04c05bc4ca3b",
+  "toolkit_revision": "fce928dafb0fc021d2da097d0b3e9f37fdd231b6",
   "fuzzing": {
-    "toolkit_ref": "6b70855d05f0fc2d731cdc3fd4ee04c05bc4ca3b"
+    "toolkit_ref": "fce928dafb0fc021d2da097d0b3e9f37fdd231b6"
   },
   "change_scope": {
     "documentation_paths": [
